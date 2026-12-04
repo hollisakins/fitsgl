@@ -1,0 +1,89 @@
+name: Publish fitsgl (PyPI)
+
+# Publishes fitsgl-py/ to PyPI when a `py-v<version>` tag is pushed. The tag
+# prefix keeps this independent of the `core-v*` npm releases.
+#
+# Auth is PyPI Trusted Publishing (OIDC): no API token. The PyPI project trusts
+# this repo + workflow file (publish-py.yml) + GitHub environment `pypi`, so
+# renaming this file or the environment breaks publishing until PyPI is updated.
+#
+# A manual run (workflow_dispatch) is a dry run: it tests and builds the
+# distributions (downloadable as an artifact) but never publishes.
+on:
+  push:
+    tags:
+      - "py-v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fitsgl-py
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -e ".[test]"
+
+      # Includes test_vendored_viewer_is_fresh, so a stale viewer bundle
+      # cannot ship to PyPI.
+      - run: pytest
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fitsgl-py
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install build twine
+
+      - run: python -m build
+
+      - name: Assert tag matches package version
+        if: startsWith(github.ref, 'refs/tags/py-v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#py-v}"
+          if [ ! -f "dist/fitsgl-${tag_version}.tar.gz" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the built version:"
+            ls dist
+            exit 1
+          fi
+
+      - run: twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: fitsgl-py/dist/
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/py-v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/fitsgl
+    permissions:
+      id-token: write # required for Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
