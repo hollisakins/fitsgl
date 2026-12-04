@@ -1,6 +1,7 @@
 name: CI
 
-# Typecheck + tests for fitsgl-core on every push to main and every PR.
+# Typecheck + tests for fitsgl-core, and pytest for fitsgl-py, on every push to
+# main and every PR.
 # The publish workflow (publish-core.yml) also gates on these, but this runs
 # them off the release path so regressions surface on PRs, not at `npm publish`.
 on:
@@ -28,3 +29,23 @@ jobs:
       - run: npm run typecheck
 
       - run: npm test
+
+  test-py:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    defaults:
+      run:
+        working-directory: fitsgl-py
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - run: pip install -e ".[test]"
+
+      - run: pytest

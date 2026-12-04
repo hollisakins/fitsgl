@@ -111,6 +111,16 @@ secret. npm can't consume the `fitsgl-core/` subdir as a git dep — the publish
 package is the supported consumption path (pnpm/yarn can pin a git subdir; see
 `docs/core-integration.md`).
 
+**Releasing `fitsgl` to PyPI:** bump `__version__` in
+`fitsgl-py/src/fitsgl/__init__.py` (the single source; `pyproject.toml` reads it
+dynamically), then push a matching `py-v<version>` tag —
+`.github/workflows/publish-py.yml` runs pytest (incl. the vendored-viewer
+freshness test), builds, `twine check`s, and publishes via PyPI **Trusted
+Publishing** (OIDC, no token). PyPI trusts this repo + the exact workflow filename
+`publish-py.yml` + the GitHub environment `pypi`; renaming either breaks
+publishing until the PyPI publisher config is updated. A manual
+`workflow_dispatch` run is a dry run (test + build, no publish).
+
 ## Conventions
 
 - **Decode correctness is gated by tests against astropy-generated fixtures.**
