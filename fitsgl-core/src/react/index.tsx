@@ -581,6 +581,13 @@ export {
   rainbowAction,
   rgbActiveGroup,
   trilogyComposite,
+  // Display-state transitions + simple-RGB limit math (the band rail's
+  // band/RGB switch, the shared range and the contrast slider).
+  applyContrast,
+  enterRgb,
+  leaveTrilogy,
+  selectBand,
+  sharedRange,
 } from './explorer-state.js';
 export type {
   BandChip,
