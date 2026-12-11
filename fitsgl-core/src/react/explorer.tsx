@@ -1,22 +1,25 @@
 /**
- * `<FitsExplorer>` — the batteries-included React tier: a `<FitsViewer>` plus a
- * built-in control panel (band / RGB picker, stretch, colormap, limits with live
- * histograms, north-up, overlay) and a status bar. A producer's dataset drops in
- * and is interactive out of the box; a custom host that wants its own chrome uses
- * the bare `<FitsViewer>` instead. (Same package, two entry points.)
+ * `<FitsExplorer>` — the batteries-included React tier: a full-bleed `<FitsViewer>`
+ * with floating "glass" chrome over it — a top-centre band rail (field + band/RGB),
+ * a left tool rail (pan / ruler / go-to / fit / save PNG / FITS header), a
+ * collapsible right dock (Display + Layers panels) and a bottom status pill. A
+ * producer's dataset drops in and is interactive out of the box; a custom host that
+ * wants its own chrome uses the bare `<FitsViewer>` instead. (Same package, two
+ * entry points.)
  *
  * Design split, mirroring the rest of the repo:
  *  - the **dataset is inventory**; RGB role assignment is live *view state* (the
  *    user picks R/G/B on the fly), constrained only for compositing by grid group.
  *  - stretch *mode* and *limits* (black/white points) are driven IMPERATIVELY via
- *    the viewer's escape-hatch handle, not the controlled `config`: a slider drag
+ *    the viewer's escape-hatch handle, not the controlled `config`: a handle drag
  *    is high-frequency and must not churn React, and a stretch-mode flip must not
  *    re-auto-stretch away the user's manual points. The controlled `config` thus
  *    carries only bands + view + north-up; `<FitsViewer>` auto-stretches a freshly
  *    switched source, which the explorer reads back (`autoStretch` +
- *    `visibleHistogram`) to seed its sliders.
- *  - the pure decision logic (grid grouping, config derivation) lives in
- *    `./explorer-state` so it tests under Node.
+ *    `visibleHistogram`) to seed its handles. Colormap reversal, composite
+ *    saturation and the trilogy weights ride the same imperative path.
+ *  - the pure decision logic (grid grouping, config derivation, shared-range and
+ *    contrast math) lives in `./explorer-state` so it tests under Node.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -38,7 +41,6 @@ import {
   COLORMAP_NAMES,
   STRETCH_MODES,
   MAX_BANDS,
-  applyStretch,
   colormapRGB,
   formatDec,
   formatRA,
@@ -63,30 +65,31 @@ import {
 } from '../index.js';
 import {
   activeBandNames,
+  applyContrast,
   bandRailModel,
-  clampInspectorWidth,
   defaultExplorerState,
   defaultViewFromConfig,
   deriveViewerConfig,
+  enterRgb,
   explorerBandsFromConfig,
   groupBands,
   hasZscalePreset,
   isBandSelectableForRgb,
   isTrilogyComposite,
+  leaveTrilogy,
   parseLayoutState,
   planGoTo,
   rainbowAction,
   rgbActiveGroup,
+  selectBand,
   serializeLayoutState,
+  sharedRange,
   trilogyComposite,
-  INSPECTOR_MAX_WIDTH,
-  INSPECTOR_MIN_WIDTH,
   type BandRailModel,
   type ExplorerBand,
   type ExplorerDefaultView,
   type ExplorerState,
   type LayoutState,
-  type PanelId,
   type PointerToolMode,
 } from './explorer-state.js';
 import { bandsSignature, viewSignature } from './plan.js';
@@ -141,6 +144,8 @@ function applyShareToState(
   if (u.cm !== undefined && (COLORMAP_NAMES as readonly string[]).includes(u.cm)) {
     next.colormap = u.cm as ColormapName;
   }
+  if (u.cr === 0 || u.cr === 1) next.colormapReversed = u.cr === 1;
+  if (fin(u.sat) && u.sat >= 0 && u.sat <= 4) next.saturation = u.sat;
   if (u.n === 0 || u.n === 1) next.northUp = u.n === 1;
   if (u.g === 0 || u.g === 1) next.graticule = u.g === 1;
   if (
@@ -155,13 +160,24 @@ function applyShareToState(
   return next;
 }
 
-const CH_COLOR = { r: '#ff6b6b', g: '#56d089', b: '#5c8cff' } as const;
+const CH_COLOR = { r: '#ef4444', g: '#22c55e', b: '#3b82f6' } as const;
 type Role = 'r' | 'g' | 'b';
+const ROLES: readonly Role[] = ['r', 'g', 'b'];
 
-/** Global localStorage key for the inspector/shell layout chrome (width, collapse,
- *  shelve). One key, shared across datasets — a workspace set up once carries over. */
+/** The chrome accent, for the canvas-drawn bits that can't read a CSS token. */
+const ACCENT = '#fb923c';
+
+/** Transfer curves offered as Scale chips. `trilogy` is not a chip in RGB mode —
+ *  there it is the composite sub-mode toggle (simple | trilogy). */
+const SCALE_MODES: readonly StretchMode[] = ['asinh', 'log', 'sqrt', 'linear'];
+
+/** Band-rail `<select>` value for the composite entry (no band may collide with it). */
+const RGB_OPTION = '__fgl_rgb__';
+
+/** Global localStorage key for the shell layout chrome (dock open/closed). One
+ *  key, shared across datasets — a workspace set up once carries over. */
 const LAYOUT_KEY = 'fitsgl:layout';
-/** Viewport width at/below which the inspector auto-shelves (overlay on open). */
+/** Viewport width at/below which the dock starts collapsed (it overlays the image). */
 const NARROW_QUERY = '(max-width: 640px)';
 
 /** Read the persisted layout chrome, tolerating SSR / no-localStorage / quota. */
@@ -174,6 +190,14 @@ function readLayoutRaw(): string | null {
   }
 }
 
+/** One entry of the band rail's optional field dropdown. */
+export interface ExplorerField {
+  /** Stable key passed back to `onFieldChange`. */
+  name: string;
+  /** Display label; defaults to `name`. */
+  label?: string;
+}
+
 export interface FitsExplorerProps {
   /** Turnkey: a producer `FitsglConfig` (e.g. from `loadFitsglConfig`). Supplies
    *  bands + default view + catalog + title; takes precedence over the loose props. */
@@ -184,8 +208,18 @@ export interface FitsExplorerProps {
   defaultView?: ExplorerDefaultView;
   /** Overlay catalog: pre-parsed markers, or a CSV URL the component fetches. */
   catalog?: MarkerInput[] | { url: string };
-  /** Dataset label shown in the status bar (overrides `config.dataset.title`). */
+  /** Dataset label shown in the band rail (overrides `config.dataset.title`). */
   title?: string;
+  /**
+   * Sibling fields for the band rail's field dropdown (e.g. a collection's fields).
+   * With two or more entries and an `onFieldChange`, the rail's title becomes a
+   * `<select>`; the host does the actual switch (navigate, or swap `config`).
+   */
+  fields?: ExplorerField[];
+  /** The `fields` entry currently shown (its `name`). */
+  field?: string;
+  /** Called with a field `name` when the user picks another field. */
+  onFieldChange?: (name: string) => void;
   /** Tile-fetch options forwarded to `<FitsViewer>`. */
   tileOptions?: TilePyramidOptions;
   /** GPU texture budget per band, forwarded to `<FitsViewer>`. */
@@ -202,97 +236,190 @@ export interface FitsExplorerProps {
   style?: CSSProperties;
 }
 
-/** Format a data value compactly for the limits readout. */
-function fmtVal(v: number): string {
+/** Format a pixel value for the status pill: '—' for no-data / not-resident. */
+function fmtVal(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
   const a = Math.abs(v);
-  if (a !== 0 && (a >= 1e4 || a < 1e-2)) return v.toExponential(2);
-  return v.toFixed(2);
+  if (a !== 0 && (a < 1e-3 || a >= 1e5)) return v.toExponential(2);
+  return v.toPrecision(4);
 }
 
-/** A CSS gradient sampling a bundled colormap, for the preview chips. */
-function gradientCss(name: ColormapName): string {
-  const rgb = colormapRGB(name);
-  const n = rgb.length / 3;
-  const stops: string[] = [];
-  for (let i = 0; i <= 8; i++) {
-    const idx = Math.min(n - 1, Math.round((i / 8) * (n - 1)));
-    stops.push(`rgb(${rgb[idx * 3]},${rgb[idx * 3 + 1]},${rgb[idx * 3 + 2]}) ${(i / 8) * 100}%`);
+/** CSS `linear-gradient` sampled from a colormap's LUT (memoised per name+dir). */
+const gradientCache = new Map<string, string>();
+function gradientCss(name: ColormapName, reversed: boolean, stops = 12): string {
+  const key = `${name}:${reversed ? 'r' : 'f'}`;
+  const cached = gradientCache.get(key);
+  if (cached !== undefined) return cached;
+  const lut = colormapRGB(name);
+  const n = lut.length / 3;
+  const parts: string[] = [];
+  for (let j = 0; j < stops; j++) {
+    const t = j / (stops - 1);
+    const idx = Math.round((reversed ? 1 - t : t) * (n - 1));
+    parts.push(`rgb(${lut[idx * 3]},${lut[idx * 3 + 1]},${lut[idx * 3 + 2]}) ${Math.round(t * 100)}%`);
   }
-  return `linear-gradient(90deg,${stops.join(',')})`;
+  const css = `linear-gradient(90deg,${parts.join(',')})`;
+  gradientCache.set(key, css);
+  return css;
 }
 
-/** A horizontal colorbar (single-band): the colormap gradient (linear in stretched
- *  output) with data-value ticks placed through the stretch curve, so a glance maps
- *  colour → value. Returns null for a degenerate range. */
-function Colorbar({
+/** Reverse a colormap LUT by flipping the order of its RGB triplets. */
+function reverseLut(lut: Uint8Array): Uint8Array {
+  const n = lut.length / 3;
+  const out = new Uint8Array(lut.length);
+  for (let i = 0; i < n; i++) {
+    const src = (n - 1 - i) * 3;
+    out[i * 3] = lut[src];
+    out[i * 3 + 1] = lut[src + 1];
+    out[i * 3 + 2] = lut[src + 2];
+  }
+  return out;
+}
+
+/** A small toggle "chip" (stretch mode, preset, sub-mode). `on` fills with the accent. */
+const chipClass = (on: boolean): string => `fgl-chip${on ? ' on' : ''}`;
+
+const HIST_W = 256;
+const HIST_H = 40;
+
+/** Filled-area SVG path for the histogram outline; sqrt-scaled so faint tails show. */
+function histPath(counts: ArrayLike<number>): string {
+  const n = counts.length;
+  if (n === 0) return '';
+  let peak = 0;
+  for (let i = 0; i < n; i++) peak = Math.max(peak, counts[i] ?? 0);
+  if (peak <= 0) return `M0,${HIST_H} L${HIST_W},${HIST_H} Z`;
+  const dx = HIST_W / n;
+  let d = `M0,${HIST_H}`;
+  for (let i = 0; i < n; i++) {
+    const h = Math.sqrt((counts[i] ?? 0) / peak) * HIST_H;
+    const x = i * dx;
+    d += ` L${x.toFixed(2)},${(HIST_H - h).toFixed(2)} L${(x + dx).toFixed(2)},${(HIST_H - h).toFixed(2)}`;
+  }
+  return `${d} L${HIST_W},${HIST_H} Z`;
+}
+
+/**
+ * The "fine adjust": a band's display histogram with draggable black/white-point
+ * handles that live-drive the viewer's stretch. Controlled — the parent holds the
+ * `[min, max]` and pushes each change to the GPU imperatively.
+ *
+ * The handle range is the histogram's `[lo, hi]` domain (a robust wide percentile
+ * window), which is where any useful black/white point sits; a value that the
+ * auto-stretch or a typed limit placed outside it simply pins a handle to the edge.
+ */
+function StretchHistogram({
+  histo,
   min,
   max,
-  mode,
-  colormap,
+  color,
+  onChange,
 }: {
+  histo: BandHistogram;
   min: number;
   max: number;
-  mode: StretchMode;
-  colormap: ColormapName;
-}): JSX.Element | null {
-  if (!(max > min)) return null;
-  const N = 5;
-  const ticks = Array.from({ length: N }, (_, i) => {
-    const v = min + ((max - min) * i) / (N - 1);
-    const x = Math.min(1, Math.max(0, applyStretch((v - min) / (max - min), mode)));
-    return { v, x };
-  });
+  /** Fill tint (e.g. an RGB channel colour); defaults to the accent. */
+  color?: string;
+  onChange: (min: number, max: number) => void;
+}): JSX.Element {
+  const { counts, lo, hi } = histo;
+  const span = hi - lo || 1;
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  // Latest range through a ref so a drag started on one handle reads the other's
+  // current value without a stale closure.
+  const rangeRef = useRef({ min, max });
+  rangeRef.current = { min, max };
+  // Tear down an in-flight drag if the control unmounts mid-gesture.
+  const dragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanup.current?.(), []);
+
+  const path = useMemo(() => histPath(counts), [counts]);
+  const frac = (v: number): number => Math.min(1, Math.max(0, (v - lo) / span));
+  const loPct = frac(min) * 100;
+  const hiPct = frac(max) * 100;
+  const EPS = span * 1e-3;
+
+  const move = (which: 'lo' | 'hi', v: number): void => {
+    const cur = rangeRef.current;
+    if (which === 'lo') onChange(Math.min(v, cur.max - EPS), cur.max);
+    else onChange(cur.min, Math.max(v, cur.min + EPS));
+  };
+
+  const startDrag =
+    (which: 'lo' | 'hi') =>
+    (e: ReactPointerEvent<HTMLDivElement>): void => {
+      e.preventDefault();
+      const el = containerRef.current;
+      if (el === null) return;
+      const onMove = (ev: PointerEvent): void => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const f = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+        move(which, lo + f * span);
+      };
+      const onUp = (): void => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        dragCleanup.current = null;
+      };
+      dragCleanup.current = onUp;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    };
+
+  const onKey =
+    (which: 'lo' | 'hi') =>
+    (e: ReactKeyboardEvent<HTMLDivElement>): void => {
+      const dir = e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -1 : e.key === 'ArrowRight' || e.key === 'ArrowUp' ? 1 : 0;
+      if (dir === 0) return;
+      e.preventDefault();
+      const step = (span / 200) * (e.shiftKey ? 5 : 1);
+      const cur = rangeRef.current;
+      move(which, (which === 'lo' ? cur.min : cur.max) + dir * step);
+    };
+
+  const handle = (which: 'lo' | 'hi', pct: number, value: number, label: string): JSX.Element => (
+    <div
+      role="slider"
+      aria-label={label}
+      aria-valuemin={lo}
+      aria-valuemax={hi}
+      aria-valuenow={value}
+      tabIndex={0}
+      className={`fgl-hist-handle ${which}`}
+      style={{ left: `${pct}%` }}
+      onPointerDown={startDrag(which)}
+      onKeyDown={onKey(which)}
+    >
+      <span className="fgl-hist-line" />
+      <span className="fgl-hist-grip" />
+    </div>
+  );
+
   return (
-    <div className="fgl-cbar">
-      <div className="fgl-cbar-strip" style={{ background: gradientCss(colormap) }} />
-      <div className="fgl-cbar-axis">
-        {ticks.map((t, i) => (
-          <span
-            key={i}
-            className="fgl-cbar-tick"
-            style={{ left: `${t.x * 100}%`, transform: i === 0 ? 'none' : i === N - 1 ? 'translateX(-100%)' : 'translateX(-50%)' }}
-          >
-            {fmtVal(t.v)}
-          </span>
-        ))}
-      </div>
+    <div ref={containerRef} className="fgl-hist">
+      <svg viewBox={`0 0 ${HIST_W} ${HIST_H}`} preserveAspectRatio="none" aria-hidden="true" focusable="false">
+        <path d={path} fill={color ?? 'var(--accent)'} fillOpacity={0.35} />
+        {/* Clipped-out regions (below black / above white) dimmed. */}
+        <rect className="fgl-hist-clip" x={0} y={0} width={(loPct / 100) * HIST_W} height={HIST_H} />
+        <rect
+          className="fgl-hist-clip"
+          x={(hiPct / 100) * HIST_W}
+          y={0}
+          width={HIST_W - (hiPct / 100) * HIST_W}
+          height={HIST_H}
+        />
+      </svg>
+      {handle('lo', loPct, min, 'Black point')}
+      {handle('hi', hiPct, max, 'White point')}
     </div>
   );
 }
 
-/** Log-scaled histogram bars on a canvas; redraws only when its data changes. */
-function Histogram({ counts, color }: { counts: Float32Array; color: string }): JSX.Element {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  useEffect(() => {
-    const cv = ref.current;
-    if (cv === null) return;
-    const rect = cv.getBoundingClientRect();
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    cv.width = Math.max(1, rect.width * dpr);
-    cv.height = Math.max(1, rect.height * dpr);
-    const c = cv.getContext('2d');
-    if (c === null) return;
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, rect.width, rect.height);
-    const n = counts.length;
-    let mx = 0;
-    for (let i = 0; i < n; i++) {
-      const v = Math.log1p(counts[i]);
-      if (v > mx) mx = v;
-    }
-    if (mx <= 0) return;
-    const bw = rect.width / n;
-    c.fillStyle = color;
-    for (let i = 0; i < n; i++) {
-      const h = (Math.log1p(counts[i]) / mx) * rect.height;
-      c.fillRect(i * bw, rect.height - h, Math.max(1, bw - 0.5), h);
-    }
-  }, [counts, color]);
-  return <canvas ref={ref} className="fgl-hist" />;
-}
-
 /** A compact numeric input for a stretch limit: commits on blur/Enter, and re-syncs
- *  to the prop while not being edited (so a slider drag updates the shown value). */
+ *  to the prop while not being edited (so a handle drag updates the shown value). */
 function NumField({
   value,
   onCommit,
@@ -305,11 +432,11 @@ function NumField({
   const [text, setText] = useState('');
   const [editing, setEditing] = useState(false);
   useEffect(() => {
-    if (!editing) setText(String(Number(value.toPrecision(6))));
+    if (!editing) setText(String(Number(value.toPrecision(5))));
   }, [value, editing]);
   const commit = (): void => {
     const v = Number(text);
-    if (Number.isFinite(v)) onCommit(v);
+    if (text.trim() !== '' && Number.isFinite(v)) onCommit(v);
     setEditing(false);
   };
   return (
@@ -319,6 +446,7 @@ function NumField({
       inputMode="decimal"
       spellCheck={false}
       title={title}
+      aria-label={title}
       value={text}
       onFocus={() => setEditing(true)}
       onChange={(e) => setText(e.target.value)}
@@ -330,75 +458,67 @@ function NumField({
   );
 }
 
-/** A black/white-point control over a band's visible-data histogram. */
+/** The limits control: histogram + drag handles, with the exact black/white
+ *  points typed underneath. Shows a placeholder until a histogram is available. */
 function LimitsControl({
   histo,
   value,
   color,
-  label,
   onChange,
 }: {
   histo: BandHistogram | undefined;
-  value: { min: number; max: number } | undefined;
-  color: string;
-  label: string;
+  value: { min: number; max: number } | null | undefined;
+  color?: string;
   onChange: (min: number, max: number) => void;
 }): JSX.Element {
-  if (histo === undefined) {
-    return (
-      <div className="fgl-dr">
-        <div className="fgl-dr-head">
-          <span className="fgl-sw" style={{ background: color }} />
-          <span className="fgl-dr-nm">{label}</span>
-        </div>
-        <div className="fgl-dr-scanning">scanning data in view…</div>
-      </div>
-    );
-  }
-  const { lo, hi } = histo;
-  const span = hi - lo || 1;
-  const cur = value ?? { min: lo + span * 0.02, max: lo + span * 0.6 };
-  const min = Math.max(lo, Math.min(cur.min, hi));
-  const max = Math.max(lo, Math.min(cur.max, hi));
-  const step = span / 500;
-  const pct = (v: number): number => ((v - lo) / span) * 100;
+  if (histo === undefined) return <div className="fgl-scanning">scanning data in view…</div>;
+  const cur = value ?? { min: histo.lo, max: histo.hi };
   return (
-    <div className="fgl-dr">
-      <div className="fgl-dr-head">
-        <span className="fgl-sw" style={{ background: color }} />
-        <span className="fgl-dr-nm">{label}</span>
-        <span className="fgl-dr-vals">
-          <NumField value={min} title="black point" onCommit={(v) => onChange(Math.min(v, max), max)} />
-          <span className="fgl-dr-dash">–</span>
-          <NumField value={max} title="white point" onCommit={(v) => onChange(min, Math.max(v, min))} />
-        </span>
-      </div>
-      <div className="fgl-dr-track">
-        <Histogram counts={histo.counts} color={color} />
-        <div
-          className="fgl-dr-fill"
-          style={{ left: `${pct(min)}%`, width: `${Math.max(0, pct(max) - pct(min))}%`, borderColor: color }}
-        />
-        <input
-          type="range"
-          className="fgl-range"
-          min={lo}
-          max={hi}
-          step={step}
-          value={min}
-          onChange={(e) => onChange(Math.min(Number(e.target.value), max - step), max)}
-        />
-        <input
-          type="range"
-          className="fgl-range"
-          min={lo}
-          max={hi}
-          step={step}
-          value={max}
-          onChange={(e) => onChange(min, Math.max(Number(e.target.value), min + step))}
-        />
+    <div className="fgl-limits">
+      <StretchHistogram histo={histo} min={cur.min} max={cur.max} color={color} onChange={onChange} />
+      <div className="fgl-limits-vals">
+        <NumField value={cur.min} title="Black point" onCommit={(v) => onChange(Math.min(v, cur.max), cur.max)} />
+        <span className="fgl-limits-dash">–</span>
+        <NumField value={cur.max} title="White point" onCommit={(v) => onChange(cur.min, Math.max(v, cur.min))} />
       </div>
     </div>
+  );
+}
+
+/** A labelled slider row (contrast / saturation). Double-click resets to `neutral`. */
+function SliderRow({
+  label,
+  value,
+  min,
+  max,
+  step,
+  neutral,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  neutral: number;
+  onChange: (v: number) => void;
+}): JSX.Element {
+  return (
+    <label className="fgl-tri-row">
+      <span className="fgl-tri-lbl">{label}</span>
+      <input
+        type="range"
+        className="fgl-tri-range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        title={`${label} (double-click to reset)`}
+        onChange={(e) => onChange(Number(e.target.value))}
+        onDoubleClick={() => onChange(neutral)}
+      />
+      <span className="fgl-tri-val">{value.toFixed(2)}</span>
+    </label>
   );
 }
 
@@ -690,160 +810,248 @@ export function Knob({
 }
 
 /**
- * Faithful-trilogy weight matrix: every co-gridded band in the active group, each
- * with a participation checkbox and editable R/G/B contribution weights, plus a
- * "Rainbow" button that orders the bands by wavelength and spreads them blue→red.
- * Shown only for an RGB trilogy view; the noise/black knobs (`TrilogyControls`)
- * still apply globally below it. Edits are materialized into `weights`/`weightBands`
- * via `onApply` (the pure composite the parent derives the multiband view from).
+ * Faithful-trilogy weight matrix: the co-gridded bands of the active group, each
+ * with three rotary `Knob`s (its R/G/B contribution), plus a "rainbow" button that
+ * orders the bands by wavelength and spreads them blue→red. Edits are
+ * materialized into `weights`/`weightBands` via `onApply` (the pure composite the
+ * parent derives the multiband view from).
+ *
+ * `collapsible` starts the matrix MINIMIZED — only the participating bands show —
+ * with a +/− button that expands it to the whole group and reveals the
+ * participation checkboxes. Without it every band and checkbox is always shown.
  */
 export function TrilogyWeightMatrix({
   bands,
   state,
   onApply,
   onRainbow,
+  collapsible = false,
 }: {
   bands: ExplorerBand[];
   state: ExplorerState;
   onApply: (entries: Array<{ band: string; weight: BandWeight }>) => void;
   onRainbow: () => void;
+  collapsible?: boolean;
 }): JSX.Element {
   useEffect(ensureStyles, []);
+  const [expanded, setExpanded] = useState(false);
+  const showAll = !collapsible || expanded;
+
   const activeGroup = rgbActiveGroup(bands, state.rgb);
   const rows = groupBands(bands, activeGroup);
   const comp = new Map(trilogyComposite(state).map((e) => [e.band, e.weight] as const));
   const atCap = comp.size >= MAX_BANDS;
+  const visible = showAll ? rows : rows.filter((b) => comp.has(b.name));
+  const hiddenCount = rows.length - visible.length;
 
   const toggle = (name: string): void => {
     const cur = trilogyComposite(state);
     const has = cur.some((e) => e.band === name);
-    if (!has && cur.length >= MAX_BANDS) return; // cap: ignore (a note explains)
-    const next = has
-      ? cur.filter((e) => e.band !== name)
-      : [...cur, { band: name, weight: state.weights[name] ?? ([1, 1, 1] as BandWeight) }];
-    onApply(next);
+    if (!has && cur.length >= MAX_BANDS) return; // cap: the checkbox is disabled anyway
+    onApply(
+      has
+        ? cur.filter((e) => e.band !== name)
+        : [...cur, { band: name, weight: state.weights[name] ?? ([1, 1, 1] as BandWeight) }],
+    );
   };
 
   const editWeight = (name: string, ch: 0 | 1 | 2, value: number): void => {
-    const v = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+    const v = clamp01(value);
     const cur = trilogyComposite(state);
     const idx = cur.findIndex((e) => e.band === name);
-    const prev = idx >= 0 ? cur[idx].weight : state.weights[name] ?? [0, 0, 0];
+    const prev = idx >= 0 ? cur[idx]!.weight : state.weights[name] ?? ([0, 0, 0] as BandWeight);
     const w: BandWeight = ch === 0 ? [v, prev[1], prev[2]] : ch === 1 ? [prev[0], v, prev[2]] : [prev[0], prev[1], v];
-    if (idx < 0 && comp.size >= MAX_BANDS) return; // editing would add past the cap
-    const next = idx >= 0 ? cur.map((e, i) => (i === idx ? { band: name, weight: w } : e)) : [...cur, { band: name, weight: w }];
-    onApply(next);
+    if (idx < 0 && atCap) return; // editing would add past the cap
+    onApply(idx >= 0 ? cur.map((e, i) => (i === idx ? { band: name, weight: w } : e)) : [...cur, { band: name, weight: w }]);
   };
 
   return (
     <div className="fgl-wmx">
       <div className="fgl-wmx-head">
-        <span className="fgl-wmx-cap">Band weights</span>
-        <button type="button" className="fgl-rainbow" onClick={onRainbow}>
-          Rainbow
-        </button>
+        <span className="fgl-cap">Weights</span>
+        <div className="fgl-wmx-actions">
+          <button
+            type="button"
+            className="fgl-chip"
+            title="Spread the group's bands blue→red across B→R"
+            onClick={onRainbow}
+          >
+            ✦ rainbow
+          </button>
+          {collapsible && (hiddenCount > 0 || expanded) && (
+            <button
+              type="button"
+              className={chipClass(expanded)}
+              aria-expanded={expanded}
+              aria-label={expanded ? 'Show active bands only' : 'Show all bands'}
+              title={expanded ? 'Show active bands only' : `Show all bands (${hiddenCount} hidden)`}
+              onClick={() => setExpanded((x) => !x)}
+            >
+              {expanded ? '−' : '+'}
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Column header aligned with the knob triplets. */}
       <div className="fgl-wmx-cols">
-        <span />
-        <span />
-        <span className="fgl-wmx-hd" style={{ color: CH_COLOR.r }}>R</span>
-        <span className="fgl-wmx-hd" style={{ color: CH_COLOR.g }}>G</span>
-        <span className="fgl-wmx-hd" style={{ color: CH_COLOR.b }}>B</span>
+        {ROLES.map((c) => (
+          <span key={c} style={{ color: CH_COLOR[c] }}>
+            {c.toUpperCase()}
+          </span>
+        ))}
       </div>
-      {rows.map((b) => {
+
+      {visible.map((b) => {
         const on = comp.has(b.name);
         const w = comp.get(b.name) ?? ([0, 0, 0] as BandWeight);
+        const label = b.label ?? b.name;
         return (
           <div key={b.name} className={`fgl-wrow${on ? '' : ' off'}`}>
-            <input
-              type="checkbox"
-              className="fgl-wchk"
-              checked={on}
-              disabled={!on && atCap}
-              aria-label={`include ${b.label ?? b.name}`}
-              onChange={() => toggle(b.name)}
-            />
+            {showAll && (
+              <input
+                type="checkbox"
+                className="fgl-wchk"
+                checked={on}
+                disabled={!on && atCap}
+                aria-label={`include ${label}`}
+                title={!on && atCap ? `Composite is capped at ${MAX_BANDS} bands` : undefined}
+                onChange={() => toggle(b.name)}
+              />
+            )}
             <span className="fgl-wlbl">
               <span className="fgl-wswatch" style={{ background: weightSwatch(w) }} />
-              {b.label ?? b.name}
+              <span className="fgl-wname">{label}</span>
             </span>
-            {([0, 1, 2] as const).map((ch) => (
-              <Knob
-                key={ch}
-                value={w[ch]}
-                color={CH_COLOR[(['r', 'g', 'b'] as const)[ch]]}
-                label={`${b.label ?? b.name} ${'RGB'[ch]} weight`}
-                onChange={(next) => editWeight(b.name, ch, next)}
-              />
-            ))}
+            <span className="fgl-wknobs">
+              {([0, 1, 2] as const).map((ch) => (
+                <Knob
+                  key={ch}
+                  value={w[ch]}
+                  color={CH_COLOR[ROLES[ch]!]}
+                  label={`${label} ${'RGB'[ch]} weight`}
+                  onChange={(next) => editWeight(b.name, ch, next)}
+                />
+              ))}
+            </span>
           </div>
         );
       })}
-      <div className="fgl-note">
-        Each band is trilogy-stretched, then blended by its R/G/B weights.
-        {atCap ? ` Max ${MAX_BANDS} bands per composite.` : ''}
-      </div>
     </div>
   );
 }
 
-/** One-click colormap swatches (single-band mode): a chip per bundled colormap,
- *  active highlighted. Replaces the old dropdown — colormap is touched every band
- *  flip, so it earns always-visible Tier-1 chrome rather than a click-to-open menu. */
-function ColormapSwatches({
+/** The decorative on/off knob shared by the toggle rows (Layers toggles, the
+ *  colormap "reverse"). Presentational only — the wrapping `<button>` owns the
+ *  click + aria, so it never nests interactive elements. */
+function SwitchVisual({ on }: { on: boolean }): JSX.Element {
+  return <span className={`fgl-switch${on ? ' on' : ''}`} aria-hidden="true" />;
+}
+
+/**
+ * The colormap picker: a dropdown (not a swatch row) whose trigger and every
+ * option render the actual colormap as a gradient bar, with a "reverse" toggle
+ * inside the popover.
+ */
+function ColormapControl({
   value,
+  reversed,
   onChange,
+  onToggleReverse,
 }: {
   value: ColormapName;
+  reversed: boolean;
   onChange: (name: ColormapName) => void;
+  onToggleReverse: (reversed: boolean) => void;
 }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  // Close on outside click / Escape.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent): void => {
+      if (rootRef.current !== null && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
   return (
-    <div className="fgl-swatches">
-      {COLORMAP_NAMES.map((name) => (
-        <button
-          key={name}
-          type="button"
-          className={`fgl-swatch${name === value ? ' on' : ''}`}
-          aria-pressed={name === value}
-          title={name}
-          onClick={() => onChange(name)}
-        >
-          <span className="fgl-swatch-bar" style={{ background: gradientCss(name) }} />
-          <span className="fgl-swatch-nm">{name}</span>
-        </button>
-      ))}
+    <div ref={rootRef} className="fgl-cmap">
+      <button
+        type="button"
+        className="fgl-inset fgl-cmap-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={`Colormap: ${value}${reversed ? ' (reversed)' : ''}`}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <span className="fgl-cmap-bar" style={{ background: gradientCss(value, reversed) }} aria-hidden="true" />
+        <span className="fgl-cmap-name">
+          {value}
+          {reversed ? ' ⟲' : ''}
+        </span>
+        <span className="fgl-cmap-caret" aria-hidden="true">
+          ▾
+        </span>
+      </button>
+
+      {open && (
+        <div role="listbox" className="fgl-cmap-pop">
+          {/* Reverse toggle (applies to the selected colormap). */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={reversed}
+            className="fgl-cmap-rev"
+            onClick={() => onToggleReverse(!reversed)}
+          >
+            <span>Reverse</span>
+            <SwitchVisual on={reversed} />
+          </button>
+          <div className="fgl-cmap-sep" />
+          {COLORMAP_NAMES.map((name) => (
+            <button
+              key={name}
+              type="button"
+              role="option"
+              aria-selected={name === value}
+              className={`fgl-cmap-opt${name === value ? ' on' : ''}`}
+              onClick={() => {
+                onChange(name);
+                setOpen(false);
+              }}
+            >
+              <span className="fgl-cmap-bar" style={{ background: gradientCss(name, reversed) }} aria-hidden="true" />
+              <span className="fgl-cmap-optname">{name}</span>
+              <span className="fgl-cmap-check">{name === value ? '✓' : ''}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-/** One-click stretch-mode buttons (DS9 "Scale") — replaces the old <select>. */
-function ScaleButtons({
-  value,
-  onChange,
-}: {
-  value: StretchMode;
-  onChange: (mode: StretchMode) => void;
-}): JSX.Element {
-  return (
-    <div className="fgl-seg fgl-seg-wrap">
-      {STRETCH_MODES.map((m) => (
-        <button key={m} type="button" aria-pressed={value === m} onClick={() => onChange(m)}>
-          {m}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** A labelled on/off switch (View toggles). A real `role="switch"` button so it is
+/** A labelled on/off row (Layers toggles). A real `role="switch"` button so it is
  *  keyboard-reachable + announced; `disabled` dims it and blocks the toggle. */
-function ToggleSwitch({
+function ToggleRow({
   label,
+  hint,
   on,
   disabled,
   onToggle,
 }: {
   label: string;
+  hint?: string;
   on: boolean;
   disabled?: boolean;
   onToggle: () => void;
@@ -855,81 +1063,21 @@ function ToggleSwitch({
       aria-checked={on}
       aria-label={label}
       disabled={disabled === true}
-      className={`fgl-tg${on ? ' on' : ''}${disabled === true ? ' off' : ''}`}
+      className={`fgl-tg${on ? ' on' : ''}`}
       onClick={onToggle}
     >
-      <span className="fgl-tx">{label}</span>
-      <span className="fgl-switch" />
+      <span>
+        {label}
+        {hint !== undefined && <span className="fgl-tg-hint">{hint}</span>}
+      </span>
+      <SwitchVisual on={on} />
     </button>
   );
 }
 
-/** The 3×N grid-aware R/G/B picker. */
-function RgbGrid({
-  bands,
-  rgb,
-  onPick,
-}: {
-  bands: ExplorerBand[];
-  rgb: { r: string; g: string; b: string };
-  onPick: (role: Role, band: string) => void;
-}): JSX.Element {
-  const cols = `34px repeat(${bands.length}, 1fr)`;
-  return (
-    <div className="fgl-grid" style={{ gridTemplateColumns: cols }}>
-      <div />
-      {bands.map((b) => (
-        <div key={b.name} className="fgl-bandhead">
-          {b.label ?? b.name}
-        </div>
-      ))}
-      {(['r', 'g', 'b'] as const).map((role) => (
-        <RgbRow key={role} role={role} bands={bands} rgb={rgb} onPick={onPick} />
-      ))}
-    </div>
-  );
-}
-
-function RgbRow({
-  role,
-  bands,
-  rgb,
-  onPick,
-}: {
-  role: Role;
-  bands: ExplorerBand[];
-  rgb: { r: string; g: string; b: string };
-  onPick: (role: Role, band: string) => void;
-}): JSX.Element {
-  return (
-    <>
-      <div className="fgl-chlab" style={{ color: CH_COLOR[role] }}>
-        <span className="fgl-dot" style={{ background: CH_COLOR[role] }} />
-        {role.toUpperCase()}
-      </div>
-      {bands.map((b) => {
-        const on = rgb[role] === b.name;
-        const selectable = on || isBandSelectableForRgb(b, bands, rgb);
-        return (
-          <div key={b.name} className="fgl-cell">
-            <button
-              type="button"
-              className={`fgl-radio${on ? ' on' : ''}${selectable ? '' : ' disabled'}`}
-              style={on ? { color: CH_COLOR[role] } : undefined}
-              disabled={!selectable}
-              aria-label={`${role.toUpperCase()} = ${b.name}`}
-              onClick={() => onPick(role, b.name)}
-            />
-          </div>
-        );
-      })}
-    </>
-  );
-}
-
 // ---------------------------------------------------------------------------
-// App-shell chrome: left tool rail, top band rail, docked inspector. All inline
-// zero-dep SVG (same approach as `Knob`); no component library, no new deps.
+// Floating chrome: left tool rail, top band rail. All inline zero-dep SVG (same
+// approach as `Knob`); no component library, no new deps.
 // ---------------------------------------------------------------------------
 
 /** Shared attributes for the 16px line icons (stroke = currentColor). */
@@ -982,28 +1130,8 @@ const IconHeader = (): JSX.Element => (
     <path d="M3 3.5h10M3 6.5h10M3 9.5h7M3 12.5h4" />
   </svg>
 );
-const IconDisplay = (): JSX.Element => (
-  <svg {...ICON}>
-    <path d="M3 5h5.5M11.5 5H13M3 11h1.5M7.5 11H13" />
-    <circle cx="9.7" cy="5" r="1.6" />
-    <circle cx="6" cy="11" r="1.6" />
-  </svg>
-);
-const IconComposite = (): JSX.Element => (
-  <svg {...ICON}>
-    <circle cx="6" cy="6.4" r="3.3" />
-    <circle cx="10" cy="6.4" r="3.3" />
-    <circle cx="8" cy="9.8" r="3.3" />
-  </svg>
-);
-const IconView = (): JSX.Element => (
-  <svg {...ICON}>
-    <path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8Z" />
-    <circle cx="8" cy="8" r="1.8" />
-  </svg>
-);
 
-/** One left-rail button — a cursor mode (mutually exclusive, `on`) or an action. */
+/** One tool-rail button — a cursor mode (mutually exclusive, `on`) or an action. */
 function ToolButton({
   on,
   label,
@@ -1031,7 +1159,8 @@ function ToolButton({
   );
 }
 
-/** Left tool rail: cursor modes (top) + momentary frame actions (bottom). */
+/** Left tool rail — a slim glass column docked to the left edge: modal cursor
+ *  tools (pan / ruler) above a divider, then the launchers and one-shot actions. */
 function ToolRail({
   tool,
   onTool,
@@ -1052,202 +1181,98 @@ function ToolRail({
   hasHeader: boolean;
 }): JSX.Element {
   return (
-    <div className="fgl-toolrail">
-      <div className="fgl-toolgroup">
-        <ToolButton on={tool === 'pan'} label="Pan" shortcut="Esc" onClick={() => onTool('pan')}>
-          <IconPan />
+    <div className="fgl-glass fgl-toolrail">
+      <ToolButton on={tool === 'pan'} label="Pan" shortcut="Esc" onClick={() => onTool('pan')}>
+        <IconPan />
+      </ToolButton>
+      <ToolButton on={tool === 'ruler'} label="Ruler" shortcut="M" onClick={() => onTool('ruler')}>
+        <IconRuler />
+      </ToolButton>
+      <div className="fgl-toolsep" />
+      <ToolButton on={gotoOpen} label="Go to coordinates" shortcut="G" onClick={onGoto}>
+        <IconTarget />
+      </ToolButton>
+      <ToolButton label="Fit to view" onClick={onFit}>
+        <IconFit />
+      </ToolButton>
+      <ToolButton label="Save PNG" onClick={onSavePng}>
+        <IconImage />
+      </ToolButton>
+      {hasHeader && (
+        <ToolButton label="FITS header" onClick={onHeader}>
+          <IconHeader />
         </ToolButton>
-        <ToolButton on={tool === 'ruler'} label="Ruler" shortcut="M" onClick={() => onTool('ruler')}>
-          <IconRuler />
-        </ToolButton>
-      </div>
-      <div className="fgl-toolfill" />
-      <div className="fgl-toolgroup">
-        <ToolButton on={gotoOpen} label="Go to coordinates" shortcut="G" onClick={onGoto}>
-          <IconTarget />
-        </ToolButton>
-        <ToolButton label="Fit to view" onClick={onFit}>
-          <IconFit />
-        </ToolButton>
-        <ToolButton label="Save PNG" onClick={onSavePng}>
-          <IconImage />
-        </ToolButton>
-        {hasHeader && (
-          <ToolButton label="FITS header" onClick={onHeader}>
-            <IconHeader />
-          </ToolButton>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** Tier-0 band rail above the canvas: identity of what's on screen. Single mode
- *  shows selectable chips (number-key shortcuts); RGB mode shows the compact
- *  channel mapping (click → opens the Composite panel). */
-function BandRail({
-  model,
-  onPickBand,
-  onMode,
-  onOpenComposite,
-}: {
-  model: BandRailModel;
-  onPickBand: (name: string) => void;
-  onMode: (mode: 'single' | 'rgb') => void;
-  onOpenComposite: () => void;
-}): JSX.Element {
-  return (
-    <div className="fgl-bandrail">
-      <span className="fgl-bandrail-cap">bands</span>
-      <div className="fgl-bandrail-list">
-        {model.mode === 'single'
-          ? model.chips.map((c) => (
-              <button
-                key={c.name}
-                type="button"
-                className={`fgl-chip${c.active ? ' on' : ''}`}
-                aria-pressed={c.active}
-                title={c.keyHint > 0 ? `${c.label}  ·  key ${c.keyHint}` : c.label}
-                onClick={() => onPickBand(c.name)}
-              >
-                {c.keyHint > 0 && <span className="fgl-chip-key">{c.keyHint}</span>}
-                {c.label}
-              </button>
-            ))
-          : model.channels?.map((ch) => (
-              <button
-                key={ch.role}
-                type="button"
-                className="fgl-chan"
-                title={`${ch.role.toUpperCase()} = ${ch.label}  ·  edit in Composite`}
-                onClick={onOpenComposite}
-              >
-                <span className="fgl-chan-role" style={{ color: CH_COLOR[ch.role] }}>
-                  {ch.role.toUpperCase()}
-                </span>
-                <span className="fgl-chan-band">{ch.label}</span>
-              </button>
-            ))}
-      </div>
-      {model.canComposite && (
-        <button
-          type="button"
-          className={`fgl-rgbtoggle${model.mode === 'rgb' ? ' on' : ''}`}
-          aria-pressed={model.mode === 'rgb'}
-          onClick={() => onMode(model.mode === 'single' ? 'rgb' : 'single')}
-        >
-          RGB
-        </button>
       )}
     </div>
   );
 }
 
-/** A docked inspector panel definition — the registry the shell maps over (so a
- *  future Frames model can add sections without a layout rewrite). */
-interface InspectorPanel {
-  id: PanelId;
-  title: string;
-  icon: ReactNode;
-  body: ReactNode;
-}
-
-/** How the inspector renders: docked (resizable), shelved to its icon rail (wide),
- *  or shelved-with-overlay (narrow viewports). */
-type InspectorMode = 'docked' | 'shelved' | 'narrow';
-
-/** The docked right inspector: stacked, independently-collapsible panels; a
- *  shelf-to-icon-rail control; and (on narrow viewports) an overlay drawer. */
-function Inspector({
-  panels,
-  mode,
-  narrowOpen,
-  collapsed,
-  onCollapseInspector,
-  onExpandInspector,
-  onShelfIcon,
-  onToggleCollapse,
-  onCloseOverlay,
+/**
+ * Band rail — the top-centre glass pill: the field (a dropdown when the host
+ * supplies sibling `fields`, else the dataset title) and a band dropdown, nothing
+ * else. `RGB` rides as the FIRST option of the band dropdown; picking it enters
+ * composite mode (tuned in the Display panel), picking a band drops to single
+ * mode on it. Number keys 1–9 pick a band without opening the dropdown.
+ */
+function BandRail({
+  model,
+  title,
+  fields,
+  field,
+  onFieldChange,
+  onSelect,
 }: {
-  panels: InspectorPanel[];
-  mode: InspectorMode;
-  narrowOpen: boolean;
-  collapsed: Record<string, boolean>;
-  onCollapseInspector: () => void;
-  onExpandInspector: () => void;
-  onShelfIcon: (id: PanelId) => void;
-  onToggleCollapse: (id: string) => void;
-  onCloseOverlay: () => void;
-}): JSX.Element {
-  const docked = (overlay: boolean): JSX.Element => (
-    <aside className={`fgl-inspector${overlay ? ' overlay' : ''}`}>
-      <div className="fgl-inspector-head">
-        <span className="fgl-inspector-ttl">Inspector</span>
-        <button
-          type="button"
-          className="fgl-shelf-btn"
-          title={overlay ? 'Close' : 'Collapse inspector'}
-          aria-label={overlay ? 'Close inspector' : 'Collapse inspector'}
-          onClick={overlay ? onCloseOverlay : onCollapseInspector}
+  model: BandRailModel;
+  title: string | undefined;
+  fields: ExplorerField[] | undefined;
+  field: string | undefined;
+  onFieldChange: ((name: string) => void) | undefined;
+  /** `RGB_OPTION` → composite mode; a band name → single mode on that band. */
+  onSelect: (value: string) => void;
+}): JSX.Element | null {
+  const switchable = fields !== undefined && fields.length > 1 && onFieldChange !== undefined;
+  const hasField = switchable || (title !== undefined && title !== '');
+  if (!hasField && !model.show) return null;
+  const value = model.mode === 'rgb' ? RGB_OPTION : model.chips.find((c) => c.active)?.name ?? '';
+  return (
+    <div className="fgl-glass fgl-bandrail">
+      {switchable ? (
+        <select
+          className="fgl-inset fgl-mono"
+          aria-label="Field"
+          value={field ?? ''}
+          onChange={(e) => onFieldChange(e.target.value)}
         >
-          {overlay ? '×' : '⟩'}
-        </button>
-      </div>
-      <div className="fgl-inspector-body">
-        {panels.map((p) => {
-          const c = collapsed[p.id] === true;
-          return (
-            <section key={p.id} className={`fgl-panel${c ? ' collapsed' : ''}`}>
-              <button type="button" className="fgl-panel-head" aria-expanded={!c} onClick={() => onToggleCollapse(p.id)}>
-                <span className="fgl-win-ttl">{p.title}</span>
-                <span className="fgl-chev">▾</span>
-              </button>
-              {!c && <div className="fgl-panel-body">{p.body}</div>}
-            </section>
-          );
-        })}
-      </div>
-    </aside>
-  );
-
-  if (mode === 'docked') return docked(false);
-
-  const shelf = (
-    <div className="fgl-inspector shelved">
-      <button
-        type="button"
-        className="fgl-shelf-btn fgl-shelf-top"
-        title="Expand inspector"
-        aria-label="Expand inspector"
-        onClick={onExpandInspector}
-      >
-        ⟨
-      </button>
-      {panels.map((p) => (
-        <button
-          key={p.id}
-          type="button"
-          className="fgl-shelf-btn"
-          title={p.title}
-          aria-label={p.title}
-          onClick={() => onShelfIcon(p.id)}
-        >
-          {p.icon}
-        </button>
-      ))}
+          {fields.map((f) => (
+            <option key={f.name} value={f.name}>
+              {f.label ?? f.name}
+            </option>
+          ))}
+        </select>
+      ) : (
+        hasField && <span className="fgl-bandrail-title">{title}</span>
+      )}
+      {model.show && (
+        <>
+          {hasField && <span className="fgl-vsep" aria-hidden="true" />}
+          <select
+            className="fgl-inset fgl-mono"
+            aria-label="Band"
+            title="Band  ·  keys 1–9"
+            value={value}
+            onChange={(e) => onSelect(e.target.value)}
+          >
+            {model.canComposite && <option value={RGB_OPTION}>RGB</option>}
+            {model.chips.map((c) => (
+              <option key={c.name} value={c.name}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </>
+      )}
     </div>
   );
-
-  if (mode === 'narrow' && narrowOpen) {
-    return (
-      <>
-        {shelf}
-        <div className="fgl-inspector-backdrop" onClick={onCloseOverlay} />
-        {docked(true)}
-      </>
-    );
-  }
-  return shelf;
 }
 
 /**
@@ -1266,6 +1291,14 @@ function precomputedHistos(bands: readonly ExplorerBand[]): Record<string, BandH
   }
   return out;
 }
+
+/** One-click Limits presets (percentile windows go through the viewer's autostretch). */
+type LimitPreset = 'auto' | 'zscale' | 'minmax' | 'p995';
+const PRESET_PCTL: Record<Exclude<LimitPreset, 'zscale'>, [number | undefined, number | undefined]> = {
+  auto: [undefined, undefined],
+  minmax: [0, 1],
+  p995: [0.0025, 0.9975],
+};
 
 export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const handle = useRef<FitsViewerHandle>(null);
@@ -1302,15 +1335,15 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     const base = defaultExplorerState(bands, initialView);
     return urlState !== null ? applyShareToState(base, urlState, bands) : base;
   });
-  // Inspector/shell chrome (width + collapse + shelve), persisted globally; the
-  // view state above is never persisted (that stays the on-demand share link's job).
+  // Shell chrome (dock open/closed), persisted globally; the view state above is
+  // never persisted (that stays the on-demand share link's job).
   const [layout, setLayout] = useState<LayoutState>(() => parseLayoutState(readLayoutRaw()));
-  // Narrow viewports auto-shelve the inspector to its icon rail; opening a panel
-  // then floats it as an overlay (`narrowOpen`) instead of crushing the canvas.
+  // On a narrow viewport the dock overlays most of the image, so it starts
+  // collapsed there and its open state is transient (not the persisted one).
   const [narrow, setNarrow] = useState(false);
   const [narrowOpen, setNarrowOpen] = useState(false);
   const [readyTick, setReadyTick] = useState(0);
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; sky: { ra: number; dec: number } | null } | null>(null);
   const [headerOpen, setHeaderOpen] = useState(false);
   // The decorative boot overlay: shown until the first frame draws, replayed when
   // the band set reloads (a band change tears down the viewer + refetches pyramids,
@@ -1318,16 +1351,21 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const [loading, setLoading] = useState(true);
   // Cursor + zoom readouts update on every pointer-move / zoom frame. They are
   // deliberately NOT React state here: routing them through the explorer's state
-  // re-rendered the entire control panel per animation frame during interaction,
+  // re-rendered the entire control surface per animation frame during interaction,
   // stealing main-thread time from the render loop. Instead they live in a
-  // mutable store and only the `<StatusReadout>` leaf subscribes (same reasoning
-  // as the imperative stretch sliders — see the header comment).
+  // mutable store and only the `<StatusPill>` leaf subscribes (same reasoning
+  // as the imperative stretch handles — see the header comment).
   const readoutRef = useRef<ReadoutStore | null>(null);
   if (readoutRef.current === null) readoutRef.current = createReadoutStore();
   const readout = readoutRef.current;
   const [limits, setLimits] = useState<Record<string, { min: number; max: number }>>({});
   const [histos, setHistos] = useState<Record<string, BandHistogram>>(() => precomputedHistos(bands));
   const [markers, setMarkers] = useState<MarkerInput[]>(Array.isArray(catalogSource) ? catalogSource : []);
+  // Simple-RGB contrast: narrows/widens the shared limits about their midpoint.
+  // Transient tuning (not view state): it is a modifier of the limits, which are
+  // themselves imperative. `rgbBaseRef` is the contrast=1 baseline it scales from.
+  const [contrast, setContrast] = useState(1);
+  const rgbBaseRef = useRef<{ min: number; max: number } | null>(null);
   // The floating "go to" box (chrome, not view state — never shared or persisted).
   const [gotoOpen, setGotoOpen] = useState(false);
   // Whether the pinned target landed on the mosaic, read back from the engine (it
@@ -1362,8 +1400,8 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     setHistos(precomputedHistos(bands));
   }, [bands]);
 
-  // Persist the inspector/shell chrome whenever it changes (fail-safe; private mode
-  // or quota just means it doesn't stick). The read happens once in the initializer.
+  // Persist the shell chrome whenever it changes (fail-safe; private mode or quota
+  // just means it doesn't stick). The read happens once in the initializer.
   useEffect(() => {
     try {
       if (typeof window === 'undefined' || window.localStorage == null) return;
@@ -1374,27 +1412,22 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   }, [layout]);
 
   // Track the narrow-viewport breakpoint. jsdom lacks matchMedia, so the guard keeps
-  // `narrow` false in tests (desktop-docked path) — no behavioural change there.
+  // `narrow` false in tests (desktop path) — no behavioural change there.
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia(NARROW_QUERY);
     const onChange = (): void => {
       setNarrow(mq.matches);
-      if (!mq.matches) setNarrowOpen(false); // leaving narrow: don't keep a stale overlay armed
+      if (!mq.matches) setNarrowOpen(false);
     };
     onChange();
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Tear down an in-flight gutter drag if the component unmounts mid-resize, so the
-  // window listeners + body cursor never leak (the drag's own `up` handler clears it).
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => dragCleanupRef.current?.(), []);
-
   // Keyboard shortcuts: 1–9 select a band (drops RGB→single for fast blink
   // inspection); M toggles the ruler; G opens the go-to box; Esc returns to pan,
-  // clears the pinned target, and closes the overlay.
+  // clears the pinned target, and closes the go-to box.
   // Suppressed while typing in a field or when a modifier is held. Re-subscribed on
   // a band-inventory change so the number→band map stays current.
   useEffect(() => {
@@ -1411,7 +1444,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
         const b = bands[e.key.charCodeAt(0) - 49]; // '1' → index 0
         if (b !== undefined) {
           e.preventDefault();
-          setState((s) => ({ ...s, mode: 'single', band: b.name }));
+          setState((s) => selectBand(s, b.name));
         }
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
@@ -1422,7 +1455,6 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
       } else if (e.key === 'Escape') {
         setState((s) => (s.tool === 'pan' && s.target === null ? s : { ...s, tool: 'pan', target: null }));
         setGotoOpen(false);
-        setNarrowOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -1478,7 +1510,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   // The measure tool (ruler): a PointerTool (the Phase 0 seam) that turns a
   // left-drag into a measured line. Endpoints + the derived distance/PA live in the
   // readout store (per-drag high frequency), so only the overlay + status leaf
-  // re-render — never the whole control panel. WCS is read live so a band switch
+  // re-render — never the whole control surface. WCS is read live so a band switch
   // mid-session is reflected; without one only the pixel distance is defined.
   const rulerTool = useMemo<PointerTool>(
     () => ({
@@ -1555,7 +1587,39 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     getViewer()?.setStretchMode(triMissing ? 'log' : state.stretch);
   }, [state.stretch, state.mode, state.band, state.rgb, state.weightBands, bands, readyTick, getViewer]);
 
-  // Seed the limits sliders + histograms from the data in view, after the source
+  // Colormap reversal is imperative: the controlled config only carries the
+  // colormap *name*, so a reversed palette is pushed as a flipped LUT. This runs
+  // after `<FitsViewer>`'s own config effect (child effects commit first), so it
+  // wins over the forward palette the config just applied. A plain band flip keeps
+  // the viewer-level colormap, so only mode/name/direction/reload re-apply it.
+  const reversedAppliedRef = useRef(false);
+  useEffect(() => {
+    if (state.mode !== 'single' || readyTick === 0) return;
+    const v = getViewer();
+    if (v === null) return;
+    if (state.colormapReversed) {
+      v.setColormap(reverseLut(colormapRGB(state.colormap)));
+      reversedAppliedRef.current = true;
+    } else if (reversedAppliedRef.current) {
+      v.setColormap(state.colormap === 'gray' ? null : state.colormap);
+      reversedAppliedRef.current = false;
+    }
+  }, [state.mode, state.colormap, state.colormapReversed, readyTick, getViewer]);
+
+  // Composite saturation is a live viewer uniform (identity for single-band);
+  // re-pushed after every viewer (re)ready since a rebuilt viewer starts at 1.
+  const saturationAppliedRef = useRef(false);
+  useEffect(() => {
+    if (readyTick === 0) return;
+    const v = getViewer();
+    if (v === null) return;
+    if (state.saturation !== 1 || saturationAppliedRef.current) {
+      v.setSaturation(state.saturation);
+      saturationAppliedRef.current = state.saturation !== 1;
+    }
+  }, [state.saturation, readyTick, getViewer]);
+
+  // Seed the limits handles + histograms from the data in view, after the source
   // changes (or a reload). Deferred to the next drawn frame (autoStretch /
   // visibleHistogram need a frame's level+bounds), via `needSeedRef` + onFrame.
   // Keyed on the render-source signature (band set + mode, weights excluded) so a
@@ -1564,13 +1628,16 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const needSeedRef = useRef(true);
   useEffect(() => {
     needSeedRef.current = true;
+    // A source-identity change invalidates the simple-RGB contrast baseline.
+    rgbBaseRef.current = null;
+    setContrast(1);
   }, [viewSig, readyTick]);
 
   // Faithful, color-preserving trilogy from the producer's precomputed global
   // stats — no tile rescan, so it is stable and viewport-independent. Returns
   // false (caller falls back to the percentile auto-stretch) when the viewer mode
   // is mid-switch or a band lacks precomputed stats. Reflects the solved black/
-  // white points (x0/x2) back into the sliders.
+  // white points (x0/x2) back into the limits.
   const applyTrilogyFromStats = useCallback(
     (v: FitsViewerCore): boolean => {
       // The viewer mode for an RGB trilogy view is the faithful weighted composite
@@ -1607,7 +1674,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     if (v !== null) applyTrilogyFromStats(v);
   }, [state.stretch, state.trilogyParams, readyTick, getViewer, applyTrilogyFromStats]);
 
-  // Push per-band weight edits imperatively (like the limit sliders): a weight
+  // Push per-band weight edits imperatively (like the limit handles): a weight
   // tweak repaints without rebuilding the source. A change to the *set* of bands
   // goes through `setSource` (the multiband view carries the new weights), so the
   // count can momentarily mismatch mid-rebuild — guarded by the mode + a try/catch.
@@ -1622,25 +1689,34 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     }
   }, [state, readyTick, getViewer]);
 
+  // Simple-RGB shared limits: one [min, max] pushed to all three channels — no
+  // independent per-band stretch (that is what keeps a simple composite
+  // interpretable; the bands share flux units, so shared cuts are physical).
+  const setSharedLimit = useCallback(
+    (min: number, max: number): void => {
+      const v = getViewer();
+      if (v !== null) for (const role of ROLES) v.setChannelStretch(role, min, max);
+      setLimits((prev) => ({
+        ...prev,
+        [state.rgb.r]: { min, max },
+        [state.rgb.g]: { min, max },
+        [state.rgb.b]: { min, max },
+      }));
+    },
+    [getViewer, state.rgb.r, state.rgb.g, state.rgb.b],
+  );
+
   // Auto-stretch the data in view to a percentile window (fractions 0–1; omit for
   // the viewer default 1–99%), then read the applied range(s) + visible histogram
   // back into the panel. Shared by `seed()` and the one-click Limits presets.
+  // `share` (the presets, in RGB) merges the per-channel results to their envelope
+  // and pushes that one range to every channel; the seed leaves a fresh source on
+  // the viewer's own per-channel auto-stretch until the user touches the limits.
   const applyAutoStretch = useCallback(
-    async (pLo?: number, pHi?: number): Promise<void> => {
+    async (pLo?: number, pHi?: number, share = false): Promise<void> => {
       const v = getViewer();
       if (v === null) return;
       const [auto, hist] = await Promise.all([v.autoStretch(pLo, pHi), v.visibleHistogram()]);
-      setLimits((prev) => {
-        if (auto === null) return prev;
-        const next = { ...prev };
-        if (auto.mode === 'single') next[state.band] = { min: auto.min, max: auto.max };
-        else
-          for (const role of ['r', 'g', 'b'] as const) {
-            const r = auto[role];
-            if (r !== null) next[state.rgb[role]] = { min: r[0], max: r[1] };
-          }
-        return next;
-      });
       setHistos((prev) => {
         if (hist === null) return prev;
         const next = { ...prev };
@@ -1652,23 +1728,45 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
         }
         return next;
       });
+      if (auto === null) return;
+      if (auto.mode === 'single') {
+        setLimits((prev) => ({ ...prev, [state.band]: { min: auto.min, max: auto.max } }));
+        return;
+      }
+      const per = ROLES.map((role) => {
+        const r = auto[role];
+        return r !== null ? { min: r[0], max: r[1] } : undefined;
+      });
+      if (share) {
+        const env = sharedRange(per);
+        if (env !== null) setSharedLimit(env.min, env.max);
+        return;
+      }
+      setLimits((prev) => {
+        const next = { ...prev };
+        ROLES.forEach((role, i) => {
+          const r = per[i];
+          if (r !== undefined) next[state.rgb[role]] = r;
+        });
+        return next;
+      });
     },
-    [getViewer, state.band, state.rgb.r, state.rgb.g, state.rgb.b],
+    [getViewer, state.band, state.rgb.r, state.rgb.g, state.rgb.b, setSharedLimit],
   );
 
   const seed = useCallback(async (): Promise<void> => {
     const v = getViewer();
     if (v === null) return;
-    // Trilogy drives its levels from precomputed global stats (no per-channel
-    // sliders, hence no histogram readback). Fall through to the percentile
-    // auto-stretch only when trilogy could not apply (mode mid-switch / no stats).
+    // Trilogy drives its levels from precomputed global stats (no limit handles,
+    // hence no histogram readback). Fall through to the percentile auto-stretch
+    // only when trilogy could not apply (mode mid-switch / no stats).
     const trilogyApplied = state.stretch === 'trilogy' && applyTrilogyFromStats(v);
     if (!trilogyApplied) await applyAutoStretch();
   }, [getViewer, state.stretch, applyTrilogyFromStats, applyAutoStretch]);
 
   const onFrame = (info: ViewerFrameInfo): void => {
-    // Same change-guard the old setState had: a pan (level/zoom/northUp all
-    // unchanged) doesn't touch the readout at all.
+    // Change-guarded: a pan (level/zoom/northUp all unchanged) doesn't touch the
+    // readout at all.
     const prev = readout.frame;
     if (prev === null || prev.level !== info.level || prev.zoom !== info.zoom || prev.northUp !== info.northUp) {
       readout.frame = info;
@@ -1691,31 +1789,93 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     [readout],
   );
 
-  const setLimit = (bandName: string, min: number, max: number, role?: Role): void => {
+  /** Fine-adjust the single band's black/white point: push to the GPU + store it. */
+  const setLimit = (bandName: string, min: number, max: number): void => {
     setLimits((prev) => ({ ...prev, [bandName]: { min, max } }));
-    const v = getViewer();
-    if (v === null) return;
-    if (role !== undefined) v.setChannelStretch(role, min, max);
-    else v.setStretch(min, max);
+    getViewer()?.setStretch(min, max);
   };
 
-  // Apply the producer's precomputed whole-image zscale cuts (DS9/IRAF) to the
-  // active band(s) — instant, stable, and not viewport-dependent (unlike the live
-  // percentile auto-stretch). Per RGB channel in RGB mode.
-  const zscaleOf = (name: string): readonly [number, number] | undefined =>
-    bands.find((b) => b.name === name)?.zscale;
-  const applyZscale = (): void => {
-    if (state.mode === 'single') {
-      const z = zscaleOf(state.band);
-      if (z !== undefined) setLimit(state.band, z[0], z[1]);
-    } else {
-      for (const role of ['r', 'g', 'b'] as const) {
-        const z = zscaleOf(state.rgb[role]);
-        if (z !== undefined) setLimit(state.rgb[role], z[0], z[1], role);
-      }
-    }
-  };
+  // ---- display-panel handlers -----------------------------------------------
+  const bandOf = (name: string): ExplorerBand | undefined => bands.find((b) => b.name === name);
+  const labelOf = (name: string): string => bandOf(name)?.label ?? name;
+  const single = state.mode === 'single';
+  const trilogy = state.stretch === 'trilogy';
+  const activeBands = activeBandNames(state);
+  const triMissing = activeBands.some((n) => bandOf(n)?.trilogy === undefined);
+  /** Whether the weighted trilogy composite can be entered (every channel band
+   *  carries precomputed trilogy stats). */
+  const hasTrilogy = ROLES.every((role) => bandOf(state.rgb[role])?.trilogy !== undefined);
   const hasZscale = hasZscalePreset(bands, state);
+
+  /** A band's range before the viewer reports one: its histogram domain. */
+  const rangeOf = (name: string): { min: number; max: number } | undefined => {
+    const lim = limits[name];
+    if (lim !== undefined) return lim;
+    const h = histos[name];
+    return h !== undefined ? { min: h.lo, max: h.hi } : undefined;
+  };
+  // The one range the simple-RGB control shows: after any shared op all channels
+  // agree; before one (a fresh source's auto-stretch) it is their envelope.
+  const shared = single ? null : sharedRange(ROLES.map((role) => rangeOf(state.rgb[role])));
+  // The shared histogram backdrop: the middle (G) channel is the most
+  // representative single band; the handles carry the SHARED range regardless.
+  const sharedHisto = histos[state.rgb.g] ?? histos[state.rgb.r] ?? histos[state.rgb.b];
+
+  // Dragging the shared handles establishes a new contrast=1 baseline; the
+  // contrast slider then scales the limits about that baseline's midpoint; a
+  // preset resets both to the fresh envelope.
+  const onSharedLimit = (min: number, max: number): void => {
+    rgbBaseRef.current = { min, max };
+    setContrast(1);
+    setSharedLimit(min, max);
+  };
+  const onContrast = (c: number): void => {
+    setContrast(c);
+    // Latch the baseline on the first move, so successive slider steps scale the
+    // SAME range rather than compounding on the already-narrowed one.
+    if (rgbBaseRef.current === null) rgbBaseRef.current = shared;
+    const base = rgbBaseRef.current;
+    if (base === null) return;
+    const r = applyContrast(base, c);
+    setSharedLimit(r.min, r.max);
+  };
+
+  // The producer's precomputed whole-image zscale cuts (DS9/IRAF) are instant,
+  // stable, and not viewport-dependent (unlike the live percentile auto-stretch).
+  const zscaleOf = (name: string): { min: number; max: number } | undefined => {
+    const z = bandOf(name)?.zscale;
+    return z !== undefined ? { min: z[0], max: z[1] } : undefined;
+  };
+  const applyPreset = (preset: LimitPreset): void => {
+    rgbBaseRef.current = null; // the next contrast change scales the fresh range
+    setContrast(1);
+    if (preset === 'zscale') {
+      if (single) {
+        const z = zscaleOf(state.band);
+        if (z !== undefined) setLimit(state.band, z.min, z.max);
+      } else {
+        const env = sharedRange(ROLES.map((role) => zscaleOf(state.rgb[role])));
+        if (env !== null) setSharedLimit(env.min, env.max);
+      }
+      return;
+    }
+    const [pLo, pHi] = PRESET_PCTL[preset];
+    void applyAutoStretch(pLo, pHi, true);
+  };
+
+  // Band-rail intent: the band dropdown's RGB entry enters composite mode, a band
+  // name drops to single mode on it.
+  const onSelectDisplay = (value: string): void =>
+    setState((s) => (value === RGB_OPTION ? enterRgb(s) : selectBand(s, value)));
+  const setStretch = (mode: StretchMode): void => setState((s) => ({ ...s, stretch: mode }));
+  /** Switch between the simple 3-band composite and the weighted trilogy. */
+  const setRgbSubMode = (m: 'simple' | 'trilogy'): void =>
+    setState((s) => {
+      const stretch = m === 'trilogy' ? 'trilogy' : leaveTrilogy(s.stretch);
+      return stretch === s.stretch ? s : { ...s, stretch };
+    });
+  const setTrilogyParams = (patch: Partial<TrilogyParams>): void =>
+    setState((s) => ({ ...s, trilogyParams: { ...s.trilogyParams, ...patch } }));
 
   // Build a shareable link to the CURRENT view on demand (the right-click menu),
   // sky-anchoring the camera so the link survives a rebuild. The URL is never
@@ -1734,6 +1894,8 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
       n: state.northUp ? 1 : 0,
       g: state.graticule ? 1 : 0,
     };
+    if (state.colormapReversed) s.cr = 1;
+    if (state.saturation !== 1) s.sat = r(state.saturation, 3);
     if (state.stretch === 'trilogy') {
       const p = state.trilogyParams;
       s.tp = [r(p.noiselum, 6), r(p.satpercent, 6), r(p.noisesig, 4), r(p.noisesig0, 4)];
@@ -1757,80 +1919,31 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     return buildShareUrl(window.location.href, s);
   }, [state]);
 
-  const activeBands = activeBandNames(state);
-  const activeLabels = activeBands.map((n) => bands.find((b) => b.name === n)?.label ?? n);
-
   // The active band's header.json sidecar lives next to its manifest.json (same
   // dir): derive its URL by swapping the last path segment.
-  const headerBand = bands.find((b) => b.name === activeBands[0]);
+  const headerBand = bandOf(activeBands[0] ?? '');
   const headerUrl = headerBand?.tiles[0]?.replace(/[^/]*$/, 'header.json') ?? null;
   const headerLabel = headerBand?.label ?? headerBand?.name ?? '';
 
   const containerStyle =
     props.style === undefined ? ROOT_STYLE : { ...ROOT_STYLE, ...props.style };
 
-  // Right-click over the canvas opens the share menu. The inspector + rails are
-  // outside the stage now, so this only ever fires over real image pixels.
+  // Right-click over the image opens the context menu (copy coordinates / view
+  // link). The chrome floats as siblings of the stage, so this only ever fires over
+  // the image area. The sky position is the cursor readout at that moment — null
+  // without a WCS, in which case the menu offers only the link.
   const onStageContextMenu = (e: ReactMouseEvent): void => {
     e.preventDefault();
-    setMenu({ x: e.clientX, y: e.clientY });
+    const c = readout.cursor;
+    const sky = c !== null && c.ra !== null && c.dec !== null ? { ra: c.ra, dec: c.dec } : null;
+    setMenu({ x: e.clientX, y: e.clientY, sky });
   };
 
-  // ---- band rail + inspector handlers ---------------------------------------
   const rail = bandRailModel(bands, state);
-  const pickBand = (name: string): void => setState((s) => ({ ...s, mode: 'single', band: name }));
-  const toggleCollapse = (id: string): void =>
-    setLayout((l) => ({ ...l, collapsed: { ...l.collapsed, [id]: !(l.collapsed[id] === true) } }));
-  // Reveal a panel: un-shelve + un-collapse it (and pop the overlay on narrow).
-  const openPanel = (id: PanelId): void => {
-    setLayout((l) => ({ ...l, shelved: false, collapsed: { ...l.collapsed, [id]: false } }));
-    if (narrow) setNarrowOpen(true);
-  };
-  const setMode = (mode: 'single' | 'rgb'): void => {
-    setState((s) => ({ ...s, mode }));
-    if (mode === 'rgb') openPanel('composite'); // entering RGB reveals its setup
-  };
-  const collapseInspector = (): void => {
-    if (narrow) setNarrowOpen(false);
-    else setLayout((l) => ({ ...l, shelved: true }));
-  };
-  const expandInspector = (): void => {
-    if (narrow) setNarrowOpen(true);
-    else setLayout((l) => ({ ...l, shelved: false }));
-  };
-  // Drag the gutter to resize the inspector (clamped + persisted). Dragging left
-  // (decreasing clientX) widens it, since the inspector sits to the gutter's right.
-  const onGutterDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = layout.width;
-    const move = (ev: PointerEvent): void =>
-      setLayout((l) => {
-        const next = clampInspectorWidth(startW + (startX - ev.clientX));
-        return l.width === next ? l : { ...l, width: next };
-      });
-    const up = (): void => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-      document.body.style.cursor = '';
-      dragCleanupRef.current = null;
-    };
-    dragCleanupRef.current = up;
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
-    document.body.style.cursor = 'col-resize';
-  };
-  // Keyboard resize: ArrowLeft widens (gutter sits left of the inspector), ArrowRight
-  // narrows; Shift = coarse. Mirrors the drag direction + clamp.
-  const onGutterKey = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
-    const step = e.shiftKey ? 24 : 8;
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      setLayout((l) => ({ ...l, width: clampInspectorWidth(l.width + step) }));
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      setLayout((l) => ({ ...l, width: clampInspectorWidth(l.width - step) }));
-    }
+  const dockOpen = narrow ? narrowOpen : layout.dockOpen;
+  const toggleDock = (): void => {
+    if (narrow) setNarrowOpen((o) => !o);
+    else setLayout((l) => ({ ...l, dockOpen: !l.dockOpen }));
   };
 
   const savePng = (): void => {
@@ -1842,299 +1955,318 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     a.click();
   };
 
-  // ---- inspector panel registry (the shell maps over this) ------------------
-  const triMissing = activeBands.some((n) => bands.find((b) => b.name === n)?.trilogy === undefined);
-  const fineCollapsed = layout.collapsed['display.fine'] === true;
+  // ---- Display panel ---------------------------------------------------------
+  // ALL RGB construction lives here (the band rail stays a simple band/RGB switch):
+  //  - single: Scale chips + Limits presets/histogram + colormap dropdown.
+  //  - RGB · simple: pick the three channel bands, ONE shared limit range, a
+  //    shared transfer curve, plus contrast and colour-saturation sliders.
+  //  - RGB · trilogy: the faithful weighted composite — the per-band weight
+  //    matrix (+ rainbow) and the trilogy tuning sliders, levels derived live
+  //    from the precomputed per-band stats.
+  const scaleModes: StretchMode[] = [...SCALE_MODES];
+  // Single-band trilogy stays reachable where the band carries the stats (or a
+  // producer default / shared link already selected it).
+  if (single && (trilogy || bandOf(state.band)?.trilogy !== undefined)) scaleModes.push('trilogy');
 
-  const displayBody = (
+  const scaleRow = (
+    <div className="fgl-group">
+      <span className="fgl-cap">Scale</span>
+      <div className="fgl-chips">
+        {scaleModes.map((m) => (
+          <button key={m} type="button" className={chipClass(state.stretch === m)} aria-pressed={state.stretch === m} onClick={() => setStretch(m)}>
+            {m}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  const presetRow = (
     <>
-      <div className="fgl-sub">
-        <span className="fgl-cap">Scale</span>
-        <ScaleButtons value={state.stretch} onChange={(m) => setState((s) => ({ ...s, stretch: m }))} />
-      </div>
-
-      <div className="fgl-sub">
-        <span className="fgl-cap">Limits</span>
-        {state.stretch === 'trilogy' ? (
-          <div className="fgl-note">Levels set from precomputed trilogy stats.</div>
-        ) : (
-          <div className="fgl-presets">
-            <button type="button" className="fgl-preset" onClick={() => void applyAutoStretch()}>
-              auto
-            </button>
-            {hasZscale && (
-              <button type="button" className="fgl-preset" title="Whole-image DS9/IRAF zscale cuts" onClick={applyZscale}>
-                zscale
-              </button>
-            )}
-            <button type="button" className="fgl-preset" title="Full data min–max in view" onClick={() => void applyAutoStretch(0, 1)}>
-              minmax
-            </button>
-            <button type="button" className="fgl-preset" title="0.25–99.75% in view" onClick={() => void applyAutoStretch(0.0025, 0.9975)}>
-              99.5%
-            </button>
-          </div>
-        )}
-      </div>
-
-      {state.mode === 'single' && (
-        <div className="fgl-sub">
-          <span className="fgl-cap">Colormap</span>
-          <ColormapSwatches value={state.colormap} onChange={(name) => setState((s) => ({ ...s, colormap: name }))} />
-          {state.stretch !== 'trilogy' &&
-            (() => {
-              const lim =
-                limits[state.band] ??
-                (histos[state.band] !== undefined
-                  ? { min: histos[state.band]!.lo, max: histos[state.band]!.hi }
-                  : undefined);
-              return lim !== undefined ? (
-                <Colorbar min={lim.min} max={lim.max} mode={state.stretch} colormap={state.colormap} />
-              ) : null;
-            })()}
-        </div>
-      )}
-
-      <div className={`fgl-disclose${fineCollapsed ? ' collapsed' : ''}`}>
-        <button
-          type="button"
-          className="fgl-disclose-head"
-          aria-expanded={!fineCollapsed}
-          onClick={() => toggleCollapse('display.fine')}
-        >
-          <span className="fgl-cap">Fine adjustment</span>
-          <span className="fgl-chev">▾</span>
+      <span className="fgl-cap">Limits</span>
+      <div className="fgl-chips">
+        <button type="button" className="fgl-chip" title="Auto-stretch to the data in view" onClick={() => applyPreset('auto')}>
+          auto
         </button>
-        {!fineCollapsed && (
-          <div className="fgl-disclose-body">
-            {state.stretch === 'trilogy' ? (
-              <TrilogyControls
-                params={state.trilogyParams}
-                missing={triMissing}
-                onChange={(patch) => setState((s) => ({ ...s, trilogyParams: { ...s.trilogyParams, ...patch } }))}
-              />
-            ) : state.mode === 'single' ? (
-              <LimitsControl
-                histo={histos[state.band]}
-                value={limits[state.band]}
-                color="#e0ad4d"
-                label={bands.find((b) => b.name === state.band)?.label ?? state.band}
-                onChange={(min, max) => setLimit(state.band, min, max)}
-              />
-            ) : (
-              (['r', 'g', 'b'] as const).map((role) => {
-                const bn = state.rgb[role];
-                return (
-                  <LimitsControl
-                    key={role}
-                    histo={histos[bn]}
-                    value={limits[bn]}
-                    color={CH_COLOR[role]}
-                    label={`${role.toUpperCase()} · ${bands.find((b) => b.name === bn)?.label ?? bn}`}
-                    onChange={(min, max) => setLimit(bn, min, max, role)}
-                  />
-                );
-              })
-            )}
-          </div>
+        {hasZscale && (
+          <button type="button" className="fgl-chip" title="Whole-image DS9/IRAF zscale cuts" onClick={() => applyPreset('zscale')}>
+            zscale
+          </button>
         )}
+        <button type="button" className="fgl-chip" title="Full data min–max in view" onClick={() => applyPreset('minmax')}>
+          minmax
+        </button>
+        <button type="button" className="fgl-chip" title="0.25–99.75% in view" onClick={() => applyPreset('p995')}>
+          99.5%
+        </button>
       </div>
     </>
   );
 
-  const compositeBody =
-    state.mode === 'single' ? (
-      <div className="fgl-note">Switch to RGB (band rail) to composite co-gridded bands into colour.</div>
-    ) : state.stretch === 'trilogy' ? (
-      <TrilogyWeightMatrix
-        bands={bands}
-        state={state}
-        onApply={(entries) =>
-          setState((s) => {
-            const weights = { ...s.weights };
-            for (const e of entries) weights[e.band] = e.weight;
-            return { ...s, weights, weightBands: entries.map((e) => e.band) };
-          })
-        }
-        onRainbow={() =>
-          setState((s) => {
-            const patch = rainbowAction(bands, rgbActiveGroup(bands, s.rgb));
-            return { ...s, weights: { ...s.weights, ...patch.weights }, weightBands: patch.weightBands };
-          })
-        }
-      />
-    ) : (
-      <>
-        <RgbGrid
-          bands={bands}
-          rgb={state.rgb}
-          onPick={(role, band) => setState((s) => ({ ...s, rgb: { ...s.rgb, [role]: band } }))}
-        />
-        <div className="fgl-note">RGB requires co-gridded bands — cross-grid filters grey out.</div>
-      </>
-    );
+  const trilogyControls = (
+    <TrilogyControls params={state.trilogyParams} missing={triMissing} onChange={setTrilogyParams} />
+  );
 
-  const viewBody = (
-    <>
-      <ToggleSwitch
+  const displayPanel = (
+    <div className="fgl-section">
+      <div className="fgl-section-head">
+        <h4 className="fgl-cap">Display</h4>
+        <span className="fgl-summary">
+          {single ? labelOf(state.band) : trilogy ? 'RGB · trilogy' : 'RGB · simple'}
+          {!single && trilogy ? '' : ` · ${state.stretch}`}
+        </span>
+      </div>
+
+      {/* RGB sub-mode: simple 3-band composite vs faithful weighted trilogy. */}
+      {!single && (
+        <div className="fgl-chips fgl-chips-fill">
+          <button
+            type="button"
+            className={chipClass(!trilogy)}
+            aria-pressed={!trilogy}
+            title="Three bands, one shared stretch — easy to read quantitatively"
+            onClick={() => setRgbSubMode('simple')}
+          >
+            simple
+          </button>
+          <button
+            type="button"
+            className={chipClass(trilogy)}
+            aria-pressed={trilogy}
+            disabled={!hasTrilogy && !trilogy}
+            title={
+              hasTrilogy
+                ? 'Weighted multi-band trilogy — the publication-style composite'
+                : 'Needs precomputed trilogy stats (rebuild the dataset)'
+            }
+            onClick={() => setRgbSubMode('trilogy')}
+          >
+            trilogy
+          </button>
+        </div>
+      )}
+
+      {single ? (
+        <>
+          {scaleRow}
+          {trilogy ? (
+            <div className="fgl-group">
+              <span className="fgl-cap">Levels</span>
+              {trilogyControls}
+            </div>
+          ) : (
+            <div className="fgl-group">
+              {presetRow}
+              <LimitsControl
+                histo={histos[state.band]}
+                value={limits[state.band]}
+                onChange={(min, max) => setLimit(state.band, min, max)}
+              />
+            </div>
+          )}
+          <div className="fgl-group">
+            <span className="fgl-cap">Colormap</span>
+            <ColormapControl
+              value={state.colormap}
+              reversed={state.colormapReversed}
+              onChange={(name) => setState((s) => ({ ...s, colormap: name }))}
+              onToggleReverse={(reversed) => setState((s) => ({ ...s, colormapReversed: reversed }))}
+            />
+          </div>
+        </>
+      ) : trilogy ? (
+        <>
+          <TrilogyWeightMatrix
+            collapsible
+            bands={bands}
+            state={state}
+            onApply={(entries) =>
+              setState((s) => {
+                const weights = { ...s.weights };
+                for (const e of entries) weights[e.band] = e.weight;
+                return { ...s, weights, weightBands: entries.map((e) => e.band) };
+              })
+            }
+            onRainbow={() =>
+              setState((s) => {
+                const patch = rainbowAction(bands, rgbActiveGroup(bands, s.rgb));
+                return { ...s, weights: { ...s.weights, ...patch.weights }, weightBands: patch.weightBands };
+              })
+            }
+          />
+          {trilogyControls}
+        </>
+      ) : (
+        <>
+          {/* RGB · simple — 3 channel picks + ONE shared stretch. */}
+          <div className="fgl-group">
+            <span className="fgl-cap">Channels</span>
+            {ROLES.map((role) => (
+              <label key={role} className="fgl-chan" title={`${role.toUpperCase()} channel`}>
+                <span className="fgl-chan-dot" style={{ background: CH_COLOR[role] }} aria-hidden="true" />
+                <select
+                  className="fgl-inset fgl-mono"
+                  aria-label={`${role.toUpperCase()} channel band`}
+                  value={state.rgb[role]}
+                  onChange={(e) => {
+                    const band = e.target.value;
+                    setState((s) => ({ ...s, rgb: { ...s.rgb, [role]: band } }));
+                  }}
+                >
+                  {bands.map((b) => (
+                    // RGB requires co-gridded bands — cross-grid filters grey out.
+                    <option
+                      key={b.name}
+                      value={b.name}
+                      disabled={state.rgb[role] !== b.name && !isBandSelectableForRgb(b, bands, state.rgb)}
+                    >
+                      {b.label ?? b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
+          </div>
+
+          {scaleRow}
+
+          <div className="fgl-group">
+            {presetRow}
+            <LimitsControl histo={sharedHisto} value={shared} onChange={onSharedLimit} />
+          </div>
+
+          <div className="fgl-group">
+            <span className="fgl-cap">Color</span>
+            <SliderRow label="Contrast" value={contrast} min={0.25} max={4} step={0.05} neutral={1} onChange={onContrast} />
+            <SliderRow
+              label="Saturation"
+              value={state.saturation}
+              min={0}
+              max={2}
+              step={0.05}
+              neutral={1}
+              onChange={(v) => setState((s) => ({ ...s, saturation: v }))}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  // ---- Layers panel: what is drawn OVER the imagery + the orientation ---------
+  const layersPanel = (
+    <div className="fgl-section fgl-section-sep">
+      <h4 className="fgl-cap">Layers</h4>
+      <ToggleRow
+        label="Catalog"
+        hint={markers.length > 0 ? `(${markers.length})` : undefined}
+        on={markers.length > 0 && state.overlay}
+        disabled={markers.length === 0}
+        onToggle={() => setState((s) => ({ ...s, overlay: !s.overlay }))}
+      />
+      <ToggleRow
+        label="Graticule"
+        on={state.graticule}
+        onToggle={() => setState((s) => ({ ...s, graticule: !s.graticule }))}
+      />
+      <ToggleRow
         label="North up"
         on={state.northUp}
         onToggle={() => setState((s) => ({ ...s, northUp: !s.northUp }))}
       />
-      <ToggleSwitch
-        label="Coordinate grid"
-        on={state.graticule}
-        onToggle={() => setState((s) => ({ ...s, graticule: !s.graticule }))}
-      />
-      <ToggleSwitch
-        label="Catalog overlay"
-        on={state.overlay}
-        disabled={markers.length === 0}
-        onToggle={() => setState((s) => ({ ...s, overlay: !s.overlay }))}
-      />
-    </>
+    </div>
   );
-
-  const panels: InspectorPanel[] = [
-    { id: 'display', title: 'Display', icon: <IconDisplay />, body: displayBody },
-    { id: 'composite', title: 'Composite', icon: <IconComposite />, body: compositeBody },
-    { id: 'view', title: 'View', icon: <IconView />, body: viewBody },
-  ];
-
-  const inspectorMode: InspectorMode = narrow ? 'narrow' : layout.shelved ? 'shelved' : 'docked';
-  // Docked: 4 tracks — the resize gutter <div> is the 3rd in-flow child. Shelved/narrow:
-  // the gutter isn't rendered, so use a 3-track template; otherwise the shelf rail (the
-  // 3rd in-flow child) auto-places into the gutter track and a 4th empty track strands it.
-  const shellStyle: CSSProperties = {
-    gridTemplateColumns:
-      inspectorMode === 'docked'
-        ? `auto minmax(0,1fr) 6px ${layout.width}px`
-        : 'auto minmax(0,1fr) 38px',
-  };
 
   return (
     <div className={`fgl-explorer${props.className === undefined ? '' : ` ${props.className}`}`} style={containerStyle}>
+      {/* The image is the hero: full-bleed, with every control floating over it. */}
+      <div className="fgl-stage" onContextMenu={onStageContextMenu}>
+        <FitsViewer
+          config={viewerConfig}
+          ref={handle}
+          tileOptions={props.tileOptions}
+          textureBudget={props.textureBudget}
+          hiDpiLevels={props.hiDpiLevels}
+          markerTooltip={props.markerTooltip}
+          onMarkerClick={props.onMarkerClick}
+          onCursor={onCursor}
+          onFrame={onFrame}
+          onReady={() => setReadyTick((t) => t + 1)}
+          onError={(e) => {
+            setLoading(false);
+            props.onError?.(e);
+          }}
+        >
+          {state.graticule && <Graticule getViewer={getViewer} store={readout} />}
+          {state.tool === 'ruler' && <RulerOverlay getViewer={getViewer} store={readout} />}
+          <FitsLoadingField active={loading} accent={ACCENT} />
+        </FitsViewer>
+      </div>
+
+      <ToolRail
+        tool={state.tool}
+        onTool={(t) => setState((s) => ({ ...s, tool: t }))}
+        gotoOpen={gotoOpen}
+        onGoto={() => setGotoOpen((o) => !o)}
+        onFit={() => handle.current?.fitToImage()}
+        onSavePng={savePng}
+        onHeader={() => setHeaderOpen(true)}
+        hasHeader={headerUrl !== null}
+      />
+
+      <BandRail
+        model={rail}
+        title={title}
+        fields={props.fields}
+        field={props.field}
+        onFieldChange={props.onFieldChange}
+        onSelect={onSelectDisplay}
+      />
+
+      {gotoOpen && (
+        <GotoOverlay
+          target={state.target}
+          targetInside={targetInside}
+          onGo={goTo}
+          onClear={clearTarget}
+          onClose={() => setGotoOpen(false)}
+        />
+      )}
+
+      {/* Right control dock — Display + Layers. Height hugs the content (then
+          scrolls); collapse slides it off the right edge (kept mounted so the
+          panel state survives + animates). */}
+      <aside className={`fgl-glass fgl-dock${dockOpen ? '' : ' closed'}`} aria-label="Display controls" aria-hidden={!dockOpen}>
+        {displayPanel}
+        {layersPanel}
+      </aside>
+      <button
+        type="button"
+        className={`fgl-glass fgl-dock-tab${dockOpen ? '' : ' closed'}`}
+        aria-label={dockOpen ? 'Collapse controls' : 'Expand controls'}
+        aria-expanded={dockOpen}
+        title={dockOpen ? 'Collapse controls' : 'Expand controls'}
+        onClick={toggleDock}
+      >
+        {dockOpen ? '›' : '‹'}
+      </button>
+
+      <StatusPill
+        store={readout}
+        bandLabel={single ? labelOf(state.band) : 'RGB'}
+        bandTitle={activeBands.map(labelOf).join(' · ')}
+        stretch={state.stretch}
+        showValue={!isTrilogyComposite(state)}
+        target={state.target}
+        targetInside={targetInside}
+      />
+
       {menu !== null && (
-        <ShareMenu x={menu.x} y={menu.y} onCopy={makeShareUrl} onClose={() => setMenu(null)} />
+        <ContextMenu x={menu.x} y={menu.y} sky={menu.sky} onCopyLink={makeShareUrl} onClose={() => setMenu(null)} />
       )}
       {headerOpen && headerUrl !== null && (
         <HeaderPanel url={headerUrl} title={headerLabel} onClose={() => setHeaderOpen(false)} />
       )}
-      <div className="fgl-shell" style={shellStyle}>
-        <ToolRail
-          tool={state.tool}
-          onTool={(t) => setState((s) => ({ ...s, tool: t }))}
-          gotoOpen={gotoOpen}
-          onGoto={() => setGotoOpen((o) => !o)}
-          onFit={() => handle.current?.fitToImage()}
-          onSavePng={savePng}
-          onHeader={() => setHeaderOpen(true)}
-          hasHeader={headerUrl !== null}
-        />
-        <div className="fgl-main">
-          {rail.show && (
-            <BandRail
-              model={rail}
-              onPickBand={pickBand}
-              onMode={setMode}
-              onOpenComposite={() => openPanel('composite')}
-            />
-          )}
-          <div className="fgl-stage" onContextMenu={onStageContextMenu}>
-            <FitsViewer
-              config={viewerConfig}
-              ref={handle}
-              tileOptions={props.tileOptions}
-              textureBudget={props.textureBudget}
-              hiDpiLevels={props.hiDpiLevels}
-              markerTooltip={props.markerTooltip}
-              onMarkerClick={props.onMarkerClick}
-              onCursor={onCursor}
-              onFrame={onFrame}
-              onReady={() => setReadyTick((t) => t + 1)}
-              onError={(e) => {
-                setLoading(false);
-                props.onError?.(e);
-              }}
-            >
-              {state.graticule && <Graticule getViewer={getViewer} store={readout} />}
-              {state.tool === 'ruler' && <RulerOverlay getViewer={getViewer} store={readout} />}
-              <FitsLoadingField active={loading} />
-            </FitsViewer>
-            {gotoOpen && (
-              <GotoOverlay
-                target={state.target}
-                targetInside={targetInside}
-                onGo={goTo}
-                onClear={clearTarget}
-                onClose={() => setGotoOpen(false)}
-              />
-            )}
-          </div>
-        </div>
-        {inspectorMode === 'docked' && (
-          <div
-            className="fgl-gutter"
-            onPointerDown={onGutterDown}
-            onKeyDown={onGutterKey}
-            tabIndex={0}
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize inspector"
-            aria-valuemin={INSPECTOR_MIN_WIDTH}
-            aria-valuemax={INSPECTOR_MAX_WIDTH}
-            aria-valuenow={layout.width}
-          />
-        )}
-        <Inspector
-          panels={panels}
-          mode={inspectorMode}
-          narrowOpen={narrowOpen}
-          collapsed={layout.collapsed}
-          onCollapseInspector={collapseInspector}
-          onExpandInspector={expandInspector}
-          onShelfIcon={openPanel}
-          onToggleCollapse={toggleCollapse}
-          onCloseOverlay={() => setNarrowOpen(false)}
-        />
-      </div>
-
-      {/* status bar */}
-      <div className="fgl-status">
-        <span className="fgl-brand">FITSGL</span>
-        <span className="fgl-item">
-          <i>field</i>
-          <b>{title ?? '—'}</b>
-        </span>
-        <span className="fgl-div" />
-        <span className="fgl-item">
-          <i>mode</i>
-          <b>{state.mode === 'single' ? 'Single' : 'RGB'}</b>
-        </span>
-        <span className="fgl-item">
-          <i>bands</i>
-          <b>{activeLabels.join('·')}</b>
-        </span>
-        <span className="fgl-item">
-          <i>stretch</i>
-          <b>{state.stretch}</b>
-        </span>
-        <span className="fgl-item">
-          <i>tool</i>
-          <b>{state.tool}</b>
-        </span>
-        {state.target !== null && (
-          <span
-            className="fgl-item coord"
-            title={targetInside === false ? 'target is outside the image' : undefined}
-          >
-            <i>target{targetInside === false ? '*' : ''}</i>
-            <b>{`${formatRA(state.target.ra)} ${formatDec(state.target.dec)}`}</b>
-          </span>
-        )}
-        <span className="fgl-spacer" />
-        <StatusReadout store={readout} />
-      </div>
     </div>
   );
 }
@@ -2142,8 +2274,9 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
 /**
  * Mutable holder for the per-frame status readouts (cursor sky position + zoom).
  * The explorer's `onCursor`/`onFrame` callbacks write into it and bump `version`;
- * only `<StatusReadout>` subscribes, so a pointer move or zoom frame re-renders
- * that one leaf instead of reconciling the whole control panel at frame rate.
+ * only the `<StatusPill>` and the canvas overlays subscribe, so a pointer move or
+ * zoom frame re-renders those leaves instead of reconciling the whole control
+ * surface at frame rate.
  */
 interface ReadoutStore {
   cursor: CursorInfo | null;
@@ -2161,6 +2294,20 @@ function createReadoutStore(): ReadoutStore {
 function emitReadout(store: ReadoutStore): void {
   store.version++;
   for (const l of store.listeners) l();
+}
+
+/** Subscribe a leaf component to the readout store (re-render on every bump). */
+function useReadout(store: ReadoutStore): void {
+  useSyncExternalStore(
+    (onChange) => {
+      store.listeners.add(onChange);
+      return (): void => {
+        store.listeners.delete(onChange);
+      };
+    },
+    () => store.version,
+    () => 0,
+  );
 }
 
 /** Why a `goTo` attempt failed (drives the box's hint), or `'ok'`. */
@@ -2188,6 +2335,7 @@ function GotoOverlay({
   const [text, setText] = useState('');
   const [status, setStatus] = useState<GoToStatus>('ok');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // Open focused: the box exists to be typed into.
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
@@ -2203,10 +2351,10 @@ function GotoOverlay({
       : status === 'no-wcs'
         ? 'This band has no usable WCS.'
         : target === null
-          ? null
+          ? 'Decimal or sexagesimal, ICRS.'
           : `${formatRA(target.ra)} ${formatDec(target.dec)}${targetInside === false ? '  ·  outside image' : ''}`;
   return (
-    <div className="fgl-goto-float" role="dialog" aria-label="Go to coordinates">
+    <div className="fgl-glass fgl-goto-float" role="dialog" aria-label="Go to coordinates">
       <div className="fgl-goto">
         <input
           ref={inputRef}
@@ -2231,37 +2379,64 @@ function GotoOverlay({
               onClose();
             }
           }}
-          // Don't let a scroll over the box zoom the image underneath.
-          onWheel={(e) => e.stopPropagation()}
         />
         <button type="button" className="fgl-goto-btn" onClick={submit}>
           Go
         </button>
-        <button type="button" className="fgl-goto-x" aria-label="Close" onClick={onClose}>
+        <button type="button" className="fgl-goto-x" title="Close" aria-label="Close" onClick={onClose}>
           ×
         </button>
       </div>
-      {hint !== null && (
-        <div className={`fgl-goto-hint${err ? ' err' : ''}`}>{hint}</div>
+      <div className={`fgl-goto-hint${err ? ' err' : ''}`}>{hint}</div>
+      {target !== null && (
+        <button
+          type="button"
+          className="fgl-goto-clear"
+          onClick={() => {
+            onClear();
+            setText('');
+            setStatus('ok');
+          }}
+        >
+          Clear crosshair
+        </button>
       )}
     </div>
   );
 }
 
-/** The right-click menu: a single "Copy view link" action that builds a shareable
- *  URL on demand (the URL is never live-updated). Closes on any outside interaction. */
-function ShareMenu({
+/**
+ * The right-click menu over the image: copy the sky position under the cursor
+ * (decimal degrees or sexagesimal — each item previews exactly what it copies),
+ * and "Copy view link", which builds a shareable URL on demand (the URL is never
+ * live-updated). The coordinate group is omitted when the click had no sky
+ * position (no WCS). Closes on any outside interaction.
+ */
+function ContextMenu({
   x,
   y,
-  onCopy,
+  sky,
+  onCopyLink,
   onClose,
 }: {
   x: number;
   y: number;
-  onCopy: () => string;
+  sky: { ra: number; dec: number } | null;
+  onCopyLink: () => string;
   onClose: () => void;
 }): JSX.Element {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState({ x, y });
+  // Keep the menu inside the viewport (it is `position: fixed`).
+  useEffect(() => {
+    const el = ref.current;
+    if (el === null) return;
+    const r = el.getBoundingClientRect();
+    const nx = x + r.width > window.innerWidth ? Math.max(0, x - r.width) : x;
+    const ny = y + r.height > window.innerHeight ? Math.max(0, y - r.height) : y;
+    setPos({ x: nx, y: ny });
+  }, [x, y]);
   useEffect(() => {
     window.addEventListener('mousedown', onClose);
     window.addEventListener('keydown', onClose);
@@ -2272,24 +2447,42 @@ function ShareMenu({
       window.removeEventListener('blur', onClose);
     };
   }, [onClose]);
-  const copy = (): void => {
-    const url = onCopy();
+  const copy = (key: string, text: string): void => {
     const done = (): void => {
-      setCopied(true);
-      window.setTimeout(onClose, 900);
+      setCopied(key);
+      window.setTimeout(onClose, 700);
     };
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText !== undefined) {
-      navigator.clipboard.writeText(url).then(done, done);
+      navigator.clipboard.writeText(text).then(done, done);
     } else {
       done();
     }
   };
+  const decimal = sky !== null ? `${sky.ra.toFixed(6)} ${sky.dec.toFixed(6)}` : '';
+  const sexagesimal = sky !== null ? `${formatRA(sky.ra)} ${formatDec(sky.dec)}` : '';
+  const item = (key: string, label: string, text: () => string, detail?: string): JSX.Element => (
+    <button type="button" className="fgl-menu-item" onClick={() => copy(key, text())}>
+      <span>{copied === key ? 'Copied ✓' : label}</span>
+      {detail !== undefined && <span className="fgl-menu-detail">{detail}</span>}
+    </button>
+  );
   return (
     // Stop mousedown from reaching the window closer so the click lands on the item.
-    <div className="fgl-menu" style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()}>
-      <button type="button" className="fgl-menu-item" onClick={copy}>
-        {copied ? 'Link copied ✓' : 'Copy view link'}
-      </button>
+    <div
+      ref={ref}
+      className="fgl-menu"
+      role="menu"
+      style={{ left: pos.x, top: pos.y }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      {sky !== null && (
+        <>
+          {item('decimal', 'Copy coordinates (decimal)', () => decimal, decimal)}
+          {item('sexagesimal', 'Copy coordinates (sexagesimal)', () => sexagesimal, sexagesimal)}
+          <div className="fgl-menu-sep" />
+        </>
+      )}
+      {item('link', 'Copy view link', onCopyLink)}
     </div>
   );
 }
@@ -2387,7 +2580,7 @@ function HeaderPanel({
 }
 
 /** A Canvas2D RA/Dec graticule stacked over the GL canvas; redraws each frame by
- *  subscribing to the readout store (the per-frame leaf pattern of StatusReadout). */
+ *  subscribing to the readout store (the per-frame leaf pattern of StatusPill). */
 function Graticule({
   getViewer,
   store,
@@ -2396,16 +2589,7 @@ function Graticule({
   store: ReadoutStore;
 }): JSX.Element {
   const ref = useRef<HTMLCanvasElement | null>(null);
-  useSyncExternalStore(
-    (cb) => {
-      store.listeners.add(cb);
-      return (): void => {
-        store.listeners.delete(cb);
-      };
-    },
-    () => store.version,
-    () => 0,
-  );
+  useReadout(store);
   useEffect(() => {
     drawGraticule(ref.current, getViewer());
   });
@@ -2423,99 +2607,124 @@ function RulerOverlay({
   store: ReadoutStore;
 }): JSX.Element {
   const ref = useRef<HTMLCanvasElement | null>(null);
-  useSyncExternalStore(
-    (cb) => {
-      store.listeners.add(cb);
-      return (): void => {
-        store.listeners.delete(cb);
-      };
-    },
-    () => store.version,
-    () => 0,
-  );
+  useReadout(store);
   useEffect(() => {
     drawRuler(ref.current, getViewer(), store.ruler);
   });
   return <canvas ref={ref} className="fgl-ruler" aria-hidden="true" />;
 }
 
-/** Format a pixel value for the status bar: '—' for no-data / not-resident, else
- *  5 significant figures with trailing zeros trimmed. */
-function formatValue(v: number | null): string {
-  if (v === null || !Number.isFinite(v)) return '—';
-  return Number(v.toPrecision(5)).toString();
+/** One `key value` cell of the status pill. */
+function StatusItem({
+  k,
+  title,
+  className,
+  children,
+}: {
+  k: string;
+  title?: string;
+  className?: string;
+  children: ReactNode;
+}): JSX.Element {
+  return (
+    <span className={`fgl-item${className === undefined ? '' : ` ${className}`}`} title={title}>
+      <i>{k}</i>
+      <b>{children}</b>
+    </span>
+  );
 }
 
-/** The value/pixel/α/δ/zoom status-bar cells — the only subtree that updates per frame. */
-function StatusReadout({ store }: { store: ReadoutStore }): JSX.Element {
-  useSyncExternalStore(
-    (onChange) => {
-      store.listeners.add(onChange);
-      return (): void => {
-        store.listeners.delete(onChange);
-      };
-    },
-    () => store.version,
-    () => 0,
-  );
+/**
+ * Status pill — the bottom-centre glass readout: dual RA/Dec (sexagesimal +
+ * decimal), the cursor's pixel value per active band, pixel position, zoom, and
+ * `band · stretch`. Grows to show the pinned go-to target, and separation +
+ * position angle while the ruler has a measurement. The only chrome that updates
+ * per frame, so it subscribes to the readout store itself.
+ */
+function StatusPill({
+  store,
+  bandLabel,
+  bandTitle,
+  stretch,
+  showValue,
+  target,
+  targetInside,
+}: {
+  store: ReadoutStore;
+  bandLabel: string;
+  /** The full active-band list, for the mode cell's tooltip. */
+  bandTitle: string;
+  stretch: string;
+  /** Hide the per-band pixel values (a many-band weighted composite). */
+  showValue: boolean;
+  target: { ra: number; dec: number } | null;
+  targetInside: boolean | null;
+}): JSX.Element {
+  useReadout(store);
   const { cursor, frame, ruler } = store;
   const inside = cursor !== null && cursor.insideImage;
-  const pixStr =
-    cursor !== null && cursor.insideImage
-      ? `${Math.floor(cursor.worldX)}, ${Math.floor(cursor.worldY)}`
-      : '—';
-  const valStr =
-    cursor !== null && cursor.insideImage ? cursor.values.map(formatValue).join(' ') : '—';
+  const ra = cursor?.ra ?? null;
+  const dec = cursor?.dec ?? null;
   // The value is sampled from the displayed LOD; flag it when that isn't native (1:1).
-  const valTitle =
-    inside && cursor !== null && !cursor.native ? `binned · pyramid level ${cursor.level}` : undefined;
+  const binned = inside && !cursor.native;
   return (
-    <>
-      <span className="fgl-item coord" title={valTitle}>
-        <i>val{inside && cursor !== null && !cursor.native ? '*' : ''}</i>
-        <b>{valStr}</b>
+    <div className="fgl-glass fgl-status">
+      <StatusItem k="α" className="coord">
+        {ra !== null ? formatRA(ra) : '—'}
+      </StatusItem>
+      <StatusItem k="δ" className="coord">
+        {dec !== null ? formatDec(dec) : '—'}
+      </StatusItem>
+      <span className="fgl-status-deg">
+        {ra !== null && dec !== null ? `(${ra.toFixed(5)}, ${dec.toFixed(5)})` : ''}
       </span>
-      <span className="fgl-item coord">
-        <i>x,y</i>
-        <b>{pixStr}</b>
+      <span className="fgl-vsep" aria-hidden="true" />
+      {showValue && (
+        <StatusItem
+          k={`val${binned ? '*' : ''}`}
+          className="val"
+          title={binned ? `binned · pyramid level ${cursor.level}` : undefined}
+        >
+          {inside ? cursor.values.map(fmtVal).join(' ') : '—'}
+        </StatusItem>
+      )}
+      <StatusItem k="x,y" className="pix">
+        {inside ? `${Math.floor(cursor.worldX)}, ${Math.floor(cursor.worldY)}` : '—'}
+      </StatusItem>
+      <StatusItem k="zoom">{frame !== null ? `${frame.zoom.toFixed(2)}×` : '—'}</StatusItem>
+      <span className="fgl-status-mode" title={bandTitle}>
+        {bandLabel} · {stretch}
       </span>
-      <span className="fgl-item coord">
-        <i>α</i>
-        <b>{cursor !== null && cursor.ra !== null ? formatRA(cursor.ra) : '—'}</b>
-      </span>
-      <span className="fgl-item coord">
-        <i>δ</i>
-        <b>{cursor !== null && cursor.dec !== null ? formatDec(cursor.dec) : '—'}</b>
-      </span>
-      <span className="fgl-item">
-        <i>zoom</i>
-        <b>{frame !== null ? `${frame.zoom.toFixed(2)}×` : '—'}</b>
-      </span>
-      {ruler !== null && (
+      {target !== null && (
         <>
-          <span className="fgl-item coord" title={`${ruler.pixelDist.toFixed(2)} px`}>
-            <i>dist</i>
-            <b>{ruler.sepDeg !== null ? formatSeparation(ruler.sepDeg) : `${ruler.pixelDist.toFixed(1)} px`}</b>
-          </span>
-          {ruler.paDeg !== null && (
-            <span className="fgl-item coord">
-              <i>PA</i>
-              <b>{`${ruler.paDeg.toFixed(1)}°`}</b>
-            </span>
-          )}
+          <span className="fgl-vsep" aria-hidden="true" />
+          <StatusItem
+            k={`target${targetInside === false ? '*' : ''}`}
+            title={targetInside === false ? 'the pinned target is outside the image' : undefined}
+          >
+            {`${formatRA(target.ra)} ${formatDec(target.dec)}`}
+          </StatusItem>
         </>
       )}
-    </>
+      {ruler !== null && (
+        <>
+          <span className="fgl-vsep" aria-hidden="true" />
+          <StatusItem k="sep" title={`${ruler.pixelDist.toFixed(2)} px`}>
+            {ruler.sepDeg !== null ? formatSeparation(ruler.sepDeg) : `${ruler.pixelDist.toFixed(1)} px`}
+          </StatusItem>
+          {ruler.paDeg !== null && <StatusItem k="PA">{`${ruler.paDeg.toFixed(1)}°`}</StatusItem>}
+        </>
+      )}
+    </div>
   );
 }
 
 const ROOT_STYLE: CSSProperties = {
   position: 'relative',
-  display: 'flex',
-  flexDirection: 'column',
   width: '100%',
   height: '100%',
-  background: '#06080d',
+  overflow: 'hidden',
+  background: '#0b0910',
 };
 
 const STYLE_ID = 'fgl-explorer-styles';
@@ -2538,230 +2747,237 @@ function ensureStyles(): void {
 export const ensureExplorerStyles = ensureStyles;
 
 const STYLE_CSS = `
-/* ---- tokens (unchanged visual language) -------------------------------- */
-.fgl-explorer,.fgl-embed{--win:#0e1320;--inset:#080b12;--line:rgba(150,170,210,.11);--line2:rgba(150,170,210,.2);
-  --text:#cdd5e3;--dim:#828ca3;--faint:#566073;--gold:#e0ad4d;--gold-d:#7d6630;
-  --mono:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
-  color:var(--text);font-family:var(--mono);font-size:12.5px;}
+/* ---- tokens: the chrome floats over always-dark imagery, so its colours are
+   pinned to one dusk palette (no light theme). The glass fill is opaque enough
+   that text stays legible even over a white/grey stretch. ------------------ */
+.fgl-explorer,.fgl-embed{--bg:#16131c;--card:#1f1b27;--card-hover:#2a2435;--surface:#241f2e;
+  --line:#332c40;--line2:#423a52;--text:#f1ecf6;--dim:#b8aec6;--faint:#8b8398;
+  --accent:#fb923c;--accent-hover:#fdba74;--accent-soft:rgba(251,146,60,.14);--accent-ring:rgba(251,146,60,.45);
+  --on-accent:#1a1206;--danger:#fb7185;--glass:rgba(28,24,36,.88);
+  --sans:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  color:var(--text);font-family:var(--sans);font-size:12px;line-height:1.35;color-scheme:dark;}
 .fgl-explorer *,.fgl-embed *{box-sizing:border-box;}
-.fgl-chev{color:var(--gold);font-size:10px;transition:transform .2s;}
-.fgl-win-ttl{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim);}
-.fgl-cap{display:block;font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);margin-bottom:9px;}
+.fgl-explorer button,.fgl-explorer select,.fgl-explorer input{font-family:inherit;}
+.fgl-explorer button:focus-visible,.fgl-explorer select:focus-visible{outline:2px solid var(--accent);outline-offset:1px;}
+.fgl-mono{font-family:var(--mono) !important;}
+.fgl-cap{display:block;margin:0;font-size:11px;font-weight:500;letter-spacing:.025em;text-transform:uppercase;color:var(--faint);}
+.fgl-vsep{flex:none;width:1px;height:14px;background:var(--line);}
 
-/* ---- app shell: tool-rail | main(band-rail + canvas) | gutter | inspector */
-.fgl-shell{flex:1;min-height:0;display:grid;position:relative;}
-.fgl-main{display:flex;flex-direction:column;min-width:0;min-height:0;position:relative;}
-.fgl-stage{flex:1;position:relative;min-height:0;min-width:0;}
+/* ---- the shared glass surface: every floating control sits on the same
+   translucent, blurred panel so the image stays the hero. ----------------- */
+.fgl-glass{background:var(--glass);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  border:1px solid var(--line);box-shadow:0 20px 25px -5px rgba(0,0,0,.35),0 8px 10px -6px rgba(0,0,0,.3);}
+/* A compact inset control (dropdown, text field) on the glass surface. */
+.fgl-inset{border-radius:6px;border:1px solid var(--line);background:var(--surface);padding:4px 8px;
+  font-size:12px;color:var(--text);min-width:0;}
+select.fgl-inset{cursor:pointer;}
 
-/* ---- left tool rail (cursor modes + frame actions) --------------------- */
-.fgl-toolrail{display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 6px;
-  background:#0b0f18;border-right:1px solid var(--line2);}
-.fgl-toolgroup{display:flex;flex-direction:column;gap:4px;}
-.fgl-toolrail .fgl-toolgroup:last-child{border-top:1px solid var(--line);padding-top:8px;}
-.fgl-toolfill{flex:1;}
-.fgl-tool{width:30px;height:30px;display:flex;align-items:center;justify-content:center;background:transparent;
-  border:1px solid transparent;border-radius:5px;color:var(--dim);cursor:pointer;padding:0;}
-.fgl-tool:hover{color:var(--text);background:var(--inset);}
-.fgl-tool.on{color:var(--gold);border-color:var(--gold-d);background:rgba(224,173,77,.1);}
-
-/* ---- top band rail (Tier-0 identity) ---------------------------------- */
-.fgl-bandrail{flex:none;display:flex;align-items:center;gap:9px;padding:7px 11px;
-  background:#0b0f18;border-bottom:1px solid var(--line2);}
-.fgl-bandrail-cap{flex:none;font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);}
-.fgl-bandrail-list{flex:1;min-width:0;display:flex;align-items:center;gap:5px;flex-wrap:nowrap;overflow-x:auto;}
-.fgl-chip{flex:none;display:inline-flex;align-items:center;gap:5px;background:var(--inset);border:1px solid var(--line2);
-  border-radius:4px;color:var(--dim);font-family:var(--mono);font-size:11px;letter-spacing:.04em;padding:5px 9px;cursor:pointer;white-space:nowrap;}
-.fgl-chip:hover{color:var(--text);border-color:var(--dim);}
-.fgl-chip.on{background:var(--gold);border-color:var(--gold);color:#161003;font-weight:500;}
-.fgl-chip-key{font-size:8.5px;opacity:.55;font-variant-numeric:tabular-nums;}
-.fgl-chan{flex:none;display:inline-flex;align-items:center;gap:6px;background:var(--inset);border:1px solid var(--line2);
-  border-radius:4px;padding:4px 9px;cursor:pointer;white-space:nowrap;}
-.fgl-chan:hover{border-color:var(--dim);}
-.fgl-chan-role{font-size:10px;font-weight:700;letter-spacing:.06em;}
-.fgl-chan-band{font-size:11px;color:var(--text);}
-.fgl-rgbtoggle{flex:none;margin-left:auto;background:transparent;border:1px solid var(--line2);color:var(--dim);
-  font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;padding:5px 12px;border-radius:4px;cursor:pointer;}
-.fgl-rgbtoggle:hover{border-color:var(--gold-d);color:var(--gold);}
-.fgl-rgbtoggle.on{background:var(--gold);border-color:var(--gold);color:#161003;font-weight:600;}
-
-/* ---- resize gutter ---------------------------------------------------- */
-.fgl-gutter{cursor:col-resize;position:relative;background:transparent;outline:none;}
-.fgl-gutter::after{content:"";position:absolute;top:0;bottom:0;left:50%;width:1px;background:var(--line2);transform:translateX(-50%);}
-.fgl-gutter:hover::after{background:var(--gold-d);width:2px;}
-.fgl-gutter:focus-visible::after{background:var(--gold);width:2px;}
-
-/* ---- docked inspector + panels + shelf -------------------------------- */
-.fgl-inspector{display:flex;flex-direction:column;min-height:0;background:var(--win);border-left:1px solid var(--line2);overflow:hidden;}
-.fgl-inspector.shelved{align-items:center;gap:4px;padding:8px 0;background:#0b0f18;}
-.fgl-inspector.overlay{position:absolute;top:0;right:0;bottom:0;width:min(86vw,340px);z-index:30;box-shadow:-12px 0 40px rgba(0,0,0,.5);}
-.fgl-inspector-backdrop{position:absolute;inset:0;z-index:25;background:rgba(2,4,8,.4);}
-.fgl-inspector-head{flex:none;display:flex;align-items:center;justify-content:space-between;padding:9px 12px;border-bottom:1px solid var(--line2);}
-.fgl-inspector-ttl{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim);}
-.fgl-inspector-body{flex:1;min-height:0;overflow-y:auto;}
-.fgl-shelf-btn{display:flex;align-items:center;justify-content:center;width:28px;height:28px;background:transparent;
-  border:1px solid transparent;border-radius:5px;color:var(--dim);cursor:pointer;padding:0;font-size:13px;}
-.fgl-shelf-btn:hover{color:var(--gold);background:var(--inset);}
-.fgl-shelf-top{margin-bottom:8px;}
-.fgl-panel{border-bottom:1px solid var(--line);}
-.fgl-panel-head{display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 12px;cursor:pointer;
-  user-select:none;background:transparent;border:0;font-family:var(--mono);color:inherit;text-align:left;}
-.fgl-panel.collapsed .fgl-chev{transform:rotate(-90deg);}
-.fgl-panel-body{padding:0 12px 14px;}
-.fgl-panel-body>.fgl-tg{padding:7px 0;}
-.fgl-panel-body>.fgl-note:first-child{margin-top:0;}
-.fgl-sub{margin-top:14px;}
-.fgl-sub:first-child{margin-top:11px;}
-.fgl-presets{display:flex;flex-wrap:wrap;gap:5px;}
-.fgl-preset{flex:1;min-width:54px;background:transparent;border:1px solid var(--line2);color:var(--dim);font-family:var(--mono);
-  font-size:10px;letter-spacing:.08em;text-transform:uppercase;padding:7px 6px;border-radius:4px;cursor:pointer;}
-.fgl-preset:hover{border-color:var(--gold-d);color:var(--gold);}
-.fgl-swatches{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;}
-.fgl-swatch{display:flex;flex-direction:column;gap:3px;background:transparent;border:1px solid var(--line2);border-radius:4px;padding:4px;cursor:pointer;}
-.fgl-swatch:hover{border-color:var(--dim);}
-.fgl-swatch.on{border-color:var(--gold);}
-.fgl-swatch-bar{height:14px;border-radius:2px;border:1px solid rgba(0,0,0,.3);}
-.fgl-swatch-nm{font-size:9px;color:var(--dim);text-align:center;letter-spacing:.02em;}
-.fgl-swatch.on .fgl-swatch-nm{color:var(--gold);}
-.fgl-disclose{margin-top:14px;border-top:1px solid var(--line);padding-top:11px;}
-.fgl-disclose-head{display:flex;align-items:center;justify-content:space-between;width:100%;cursor:pointer;user-select:none;
-  background:transparent;border:0;font-family:var(--mono);color:inherit;text-align:left;padding:0;}
-.fgl-disclose-head .fgl-cap{margin-bottom:0;}
-.fgl-disclose.collapsed .fgl-chev{transform:rotate(-90deg);}
-.fgl-disclose-body{margin-top:11px;}
-
-/* ---- segmented buttons (Scale) ---------------------------------------- */
-.fgl-seg{display:flex;gap:2px;background:var(--inset);border:1px solid var(--line);border-radius:4px;padding:2px;}
-.fgl-seg.fgl-seg-wrap{flex-wrap:wrap;}
-.fgl-seg button{flex:1;border:0;background:transparent;color:var(--dim);font-family:var(--mono);font-size:11px;
-  letter-spacing:.06em;padding:6px 4px;border-radius:3px;cursor:pointer;}
-.fgl-seg.fgl-seg-wrap button{flex:1 0 auto;padding:6px 9px;}
-.fgl-seg button:hover{color:var(--text);}
-.fgl-seg button[aria-pressed="true"]{background:var(--gold);color:#161003;font-weight:500;}
-.fgl-grid{display:grid;gap:6px 5px;align-items:center;}
-.fgl-bandhead{font-size:9px;color:var(--dim);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.fgl-chlab{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:600;letter-spacing:.08em;}
-.fgl-dot{width:8px;height:8px;border-radius:50%;}
-.fgl-cell{display:flex;align-items:center;justify-content:center;}
-.fgl-radio{width:16px;height:16px;border-radius:50%;border:1.5px solid var(--line2);cursor:pointer;background:var(--inset);
-  padding:0;position:relative;color:var(--gold);}
-.fgl-radio:hover{border-color:var(--dim);}
-.fgl-radio.on{border-color:currentColor;}
-.fgl-radio.on::after{content:"";position:absolute;inset:3px;border-radius:50%;background:currentColor;}
-.fgl-radio.disabled{opacity:.16;cursor:not-allowed;}
-.fgl-note{margin-top:9px;font-size:9.5px;color:var(--faint);line-height:1.5;}
-.fgl-dr{margin-bottom:11px;}
-.fgl-dr-head{display:flex;align-items:center;gap:7px;margin-bottom:5px;}
-.fgl-sw{width:7px;height:7px;border-radius:2px;}
-.fgl-dr-nm{font-size:10.5px;color:var(--text);flex:1;letter-spacing:.03em;}
-.fgl-dr-vals{font-size:9.5px;color:var(--dim);font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:3px;}
-.fgl-dr-dash{color:var(--faint);}
-.fgl-num{width:62px;background:var(--inset);border:1px solid var(--line);border-radius:3px;color:var(--text);
-  font-family:var(--mono);font-size:9.5px;text-align:right;padding:2px 4px;outline:none;font-variant-numeric:tabular-nums;}
-.fgl-num:focus{border-color:var(--gold-d);}
-.fgl-cbar{margin-top:11px;}
-.fgl-cbar-strip{height:12px;border-radius:3px;border:1px solid var(--line2);}
-.fgl-cbar-axis{position:relative;height:13px;margin-top:3px;}
-.fgl-cbar-tick{position:absolute;top:0;font-size:9px;color:var(--dim);font-family:var(--mono);
-  font-variant-numeric:tabular-nums;white-space:nowrap;}
+/* ---- full-bleed stage (its own stacking context, under the chrome) ------- */
+.fgl-stage{position:absolute;inset:0;z-index:0;}
 .fgl-grat{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;}
 .fgl-ruler{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;}
-.fgl-modal{position:fixed;inset:0;z-index:2147483646;background:rgba(2,4,8,.62);display:flex;
+
+/* ---- left tool rail ---------------------------------------------------- */
+.fgl-toolrail{position:absolute;left:0;top:50%;transform:translateY(-50%);z-index:5;display:flex;flex-direction:column;
+  gap:4px;padding:6px;border-left:0;border-radius:0 12px 12px 0;}
+.fgl-tool{position:relative;width:36px;height:36px;display:flex;align-items:center;justify-content:center;background:transparent;
+  border:0;border-radius:8px;color:var(--dim);cursor:pointer;padding:0;transition:background-color .15s,color .15s;}
+.fgl-tool:hover{color:var(--text);background:var(--card-hover);}
+.fgl-tool.on{color:var(--accent);background:var(--accent-soft);}
+.fgl-toolsep{width:20px;height:1px;margin:2px auto;background:var(--line);}
+
+/* ---- top-centre band rail ---------------------------------------------- */
+.fgl-bandrail{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:5;display:flex;align-items:center;
+  gap:6px;padding:6px 8px;border-radius:12px;max-width:calc(100% - 24px);}
+.fgl-bandrail-title{padding:0 6px;font-family:var(--mono);font-size:12px;color:var(--dim);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;}
+.fgl-bandrail .fgl-vsep{height:20px;margin:0 2px;}
+
+/* ---- right control dock ------------------------------------------------ */
+.fgl-dock{position:absolute;right:0;top:64px;z-index:5;width:240px;max-height:calc(100% - 128px);overflow-y:auto;
+  padding:12px;border-right:0;border-radius:12px 0 0 12px;transition:transform .2s ease-out,visibility 0s;}
+.fgl-dock.closed{transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .2s ease-out,visibility 0s .2s;}
+.fgl-dock-tab{position:absolute;top:80px;right:240px;z-index:6;width:16px;height:44px;display:flex;align-items:center;
+  justify-content:center;padding:0;border-right:0;border-radius:8px 0 0 8px;color:var(--faint);cursor:pointer;
+  font-size:13px;line-height:1;transition:right .2s ease-out,color .15s;}
+.fgl-dock-tab.closed{right:0;}
+.fgl-dock-tab:hover{color:var(--text);}
+.fgl-section{display:flex;flex-direction:column;gap:12px;}
+.fgl-section-sep{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);gap:4px;}
+.fgl-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.fgl-summary{font-family:var(--mono);font-size:10px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.fgl-group{display:flex;flex-direction:column;gap:6px;}
+
+/* ---- chips (stretch mode, preset, sub-mode) ---------------------------- */
+.fgl-chips{display:flex;flex-wrap:wrap;gap:3px;}
+.fgl-chips-fill .fgl-chip{flex:1;}
+.fgl-chip{border:0;background:transparent;border-radius:6px;padding:4px 6px;font-size:12px;line-height:1.35;color:var(--dim);
+  cursor:pointer;white-space:nowrap;transition:background-color .15s,color .15s;}
+.fgl-chip:hover{background:var(--card-hover);}
+.fgl-chip.on{background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-ring);}
+.fgl-chip:disabled{opacity:.4;cursor:not-allowed;}
+.fgl-chip:disabled:hover{background:transparent;}
+
+/* ---- limits: histogram + draggable black/white-point handles ----------- */
+.fgl-hist{position:relative;-webkit-user-select:none;user-select:none;touch-action:none;}
+.fgl-hist svg{display:block;width:100%;height:40px;}
+.fgl-hist-clip{fill:var(--bg);fill-opacity:.55;}
+.fgl-hist-handle{position:absolute;top:0;width:12px;height:40px;transform:translateX(-50%);cursor:ew-resize;outline:none;}
+.fgl-hist-line{display:block;width:1px;height:100%;margin:0 auto;background:var(--text);}
+.fgl-hist-grip{position:absolute;left:50%;width:8px;height:8px;border-radius:50%;background:#fff;transform:translateX(-50%);
+  box-shadow:0 1px 2px rgba(0,0,0,.5);}
+.fgl-hist-handle.lo .fgl-hist-grip{bottom:-2px;}
+.fgl-hist-handle.hi .fgl-hist-grip{top:-2px;}
+.fgl-hist-handle:focus-visible .fgl-hist-grip{background:var(--accent);}
+.fgl-hist-handle:focus-visible .fgl-hist-line{background:var(--accent);}
+.fgl-limits-vals{display:flex;align-items:center;gap:4px;margin-top:6px;}
+.fgl-limits-dash{color:var(--faint);}
+.fgl-num{flex:1;min-width:0;width:100%;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--dim);
+  font-family:var(--mono) !important;font-size:10px;text-align:center;padding:2px 4px;outline:none;font-variant-numeric:tabular-nums;}
+.fgl-num:focus{border-color:var(--accent);color:var(--text);}
+.fgl-scanning{font-size:10px;color:var(--faint);padding:6px 0;}
+
+/* ---- labelled sliders (trilogy knobs, contrast, saturation) ------------ */
+.fgl-tri{display:flex;flex-direction:column;gap:6px;}
+.fgl-tri-warn{font-size:10px;line-height:1.4;color:var(--accent);background:var(--accent-soft);
+  border:1px solid var(--accent-ring);border-radius:6px;padding:5px 7px;}
+.fgl-tri-row{display:flex;align-items:center;gap:8px;}
+.fgl-tri-lbl{flex:none;min-width:56px;font-family:var(--mono);font-size:10px;color:var(--faint);}
+.fgl-tri-range{flex:1;min-width:0;width:100%;height:4px;margin:0;accent-color:var(--accent);cursor:ew-resize;}
+.fgl-tri-val{flex:none;min-width:32px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--dim);
+  font-variant-numeric:tabular-nums;}
+
+/* ---- trilogy weight matrix + rotary knobs ------------------------------ */
+.fgl-wmx{display:flex;flex-direction:column;gap:4px;}
+.fgl-wmx-head{display:flex;align-items:center;justify-content:space-between;gap:4px;}
+.fgl-wmx-actions{display:flex;flex:none;gap:4px;}
+.fgl-wmx-cols{display:flex;align-items:center;justify-content:flex-end;gap:4px;padding-right:2px;}
+.fgl-wmx-cols span{width:30px;text-align:center;font-family:var(--mono);font-size:9px;font-weight:600;}
+.fgl-wrow{display:flex;align-items:center;gap:6px;}
+.fgl-wrow.off{opacity:.5;}
+.fgl-wchk{flex:none;width:12px;height:12px;margin:0;accent-color:var(--accent);cursor:pointer;}
+.fgl-wlbl{flex:1;min-width:0;display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10px;color:var(--dim);}
+.fgl-wswatch{flex:none;width:8px;height:8px;border-radius:2px;border:1px solid var(--line);}
+.fgl-wname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.fgl-wknobs{display:flex;flex:none;gap:4px;}
+.fgl-knob{display:block;margin:0 auto;cursor:ns-resize;touch-action:none;outline:none;overflow:visible;
+  -webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;}
+.fgl-knob-well{fill:var(--surface);stroke:var(--line);stroke-width:1;}
+.fgl-knob-track{fill:none;stroke:var(--line2);stroke-linecap:round;}
+.fgl-knob-fill{fill:none;stroke:var(--knob-color);stroke-linecap:round;
+  filter:drop-shadow(0 0 1.5px var(--knob-color));}
+.fgl-knob-notch{fill:var(--knob-color);stroke:var(--surface);stroke-width:.6;}
+.fgl-knob-num{fill:var(--text);font-family:var(--mono);font-size:9px;font-variant-numeric:tabular-nums;
+  letter-spacing:-.02em;pointer-events:none;user-select:none;}
+.fgl-knob:hover .fgl-knob-track{stroke:var(--faint);}
+.fgl-knob:focus-visible .fgl-knob-well{stroke:var(--accent);}
+.fgl-knob:focus-visible .fgl-knob-num{fill:var(--accent);}
+/* Dimmed (off) rows already get opacity .5 from .fgl-wrow.off; also kill the
+   channel glow so a dimmed knob reads as flat/inactive, not lit. */
+.fgl-wrow.off .fgl-knob-fill{filter:none;}
+
+/* ---- RGB channel pickers ----------------------------------------------- */
+.fgl-chan{display:flex;align-items:center;gap:6px;}
+.fgl-chan-dot{flex:none;width:10px;height:10px;border-radius:2px;}
+.fgl-chan select{flex:1;width:100%;}
+
+/* ---- colormap dropdown ------------------------------------------------- */
+.fgl-cmap{position:relative;}
+.fgl-cmap-trigger{display:flex;align-items:center;gap:8px;width:100%;cursor:pointer;}
+.fgl-cmap-bar{flex:1;height:14px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--line);}
+.fgl-cmap-name{font-family:var(--mono);text-transform:capitalize;}
+.fgl-cmap-caret{color:var(--faint);}
+/* In flow (not absolutely positioned): the dock hugs its content and scrolls, so
+   an overlaid popover would be clipped by it; opening instead grows the dock. */
+.fgl-cmap-pop{margin-top:4px;border-radius:6px;border:1px solid var(--line);background:var(--card);padding:4px;}
+.fgl-cmap-rev{display:flex;align-items:center;justify-content:space-between;width:100%;border:0;background:transparent;
+  border-radius:4px;padding:4px 8px;font-size:12px;color:var(--dim);cursor:pointer;}
+.fgl-cmap-rev:hover,.fgl-cmap-opt:hover{background:var(--card-hover);}
+.fgl-cmap-sep{margin:4px 0;border-top:1px solid var(--line);}
+.fgl-cmap-opt{display:flex;align-items:center;gap:8px;width:100%;border:0;background:transparent;border-radius:4px;
+  padding:4px 6px;font-size:12px;color:var(--dim);cursor:pointer;}
+.fgl-cmap-opt.on{color:var(--text);}
+.fgl-cmap-optname{width:56px;text-align:right;font-family:var(--mono);text-transform:capitalize;}
+.fgl-cmap-check{width:12px;color:var(--accent);}
+
+/* ---- toggle rows (Layers) + the shared switch knob --------------------- */
+.fgl-tg{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;border:0;background:transparent;
+  padding:4px 0;font-size:12px;color:var(--dim);text-align:left;cursor:pointer;}
+.fgl-tg:hover{color:var(--text);}
+.fgl-tg:disabled{color:var(--faint);cursor:default;}
+.fgl-tg-hint{margin-left:6px;font-size:10px;color:var(--faint);}
+.fgl-switch{position:relative;display:inline-block;flex:none;width:28px;height:16px;border-radius:999px;background:var(--line2);
+  transition:background-color .15s;}
+.fgl-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;
+  transition:left .15s;}
+.fgl-switch.on{background:var(--accent);}
+.fgl-switch.on::after{left:14px;}
+
+/* ---- go-to-coordinate box (below the band rail, clear of the dock) ----- */
+.fgl-goto-float{position:absolute;top:64px;left:50%;transform:translateX(-50%);z-index:7;
+  width:min(384px,calc(100% - 96px));padding:8px;border-radius:12px;}
+.fgl-goto{display:flex;gap:6px;align-items:center;}
+.fgl-goto-in{flex:1;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:6px;color:var(--text);
+  font-family:var(--mono) !important;font-size:12px;padding:6px 8px;outline:none;}
+.fgl-goto-in::placeholder{color:var(--faint);}
+.fgl-goto-in:focus{border-color:var(--accent);}
+.fgl-goto-in.err{border-color:var(--danger);}
+.fgl-goto-btn{background:transparent;border:0;border-radius:6px;color:var(--dim);font-size:12px;padding:6px 10px;cursor:pointer;
+  transition:background-color .15s,color .15s;}
+.fgl-goto-btn:hover,.fgl-goto-x:hover{background:var(--card-hover);color:var(--text);}
+.fgl-goto-x{display:flex;align-items:center;justify-content:center;width:28px;height:28px;background:transparent;border:0;
+  border-radius:6px;color:var(--faint);font-size:16px;line-height:1;cursor:pointer;padding:0;}
+.fgl-goto-hint{margin-top:4px;padding:0 4px;font-family:var(--mono);font-size:10px;color:var(--faint);}
+.fgl-goto-hint.err{color:var(--danger);}
+.fgl-goto-clear{margin-top:2px;padding:0 4px;background:transparent;border:0;font-size:10px;color:var(--faint);cursor:pointer;
+  text-underline-offset:2px;}
+.fgl-goto-clear:hover{color:var(--text);text-decoration:underline;}
+
+/* ---- bottom-centre status pill ----------------------------------------- */
+.fgl-status{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:5;display:flex;align-items:center;
+  gap:16px;max-width:calc(100% - 24px);overflow:hidden;white-space:nowrap;border-radius:12px;padding:8px 16px;
+  font-family:var(--mono);font-size:12px;}
+.fgl-item{display:flex;align-items:baseline;gap:4px;}
+.fgl-item i{font-style:normal;color:var(--faint);}
+.fgl-item b{font-weight:500;color:var(--text);font-variant-numeric:tabular-nums;}
+.fgl-item.coord b{display:inline-block;min-width:11ch;}
+.fgl-item.val b{display:inline-block;min-width:6ch;}
+.fgl-item.pix b{display:inline-block;min-width:10ch;}
+.fgl-status-deg{min-width:22ch;font-size:10px;color:var(--faint);font-variant-numeric:tabular-nums;}
+.fgl-status-mode{color:var(--faint);}
+@media (max-width:1100px){.fgl-status-deg,.fgl-item.pix{display:none;}}
+@media (max-width:640px){.fgl-status{gap:10px;padding:6px 10px;font-size:11px;}.fgl-status-mode,.fgl-item.val{display:none;}}
+
+/* ---- right-click context menu ------------------------------------------ */
+.fgl-menu{position:fixed;z-index:2147483647;background:var(--card);border:1px solid var(--line);border-radius:8px;
+  padding:4px;box-shadow:0 20px 25px -5px rgba(0,0,0,.45),0 8px 10px -6px rgba(0,0,0,.4);}
+.fgl-menu{min-width:220px;}
+.fgl-menu-item{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;background:transparent;border:0;
+  color:var(--text);font-size:12px;padding:6px 12px;border-radius:5px;cursor:pointer;white-space:nowrap;}
+.fgl-menu-item:hover{background:var(--card-hover);}
+.fgl-menu-detail{font-family:var(--mono);font-size:10px;color:var(--faint);}
+.fgl-menu-sep{margin:4px 0;border-top:1px solid var(--line);}
+
+/* ---- FITS header modal -------------------------------------------------- */
+.fgl-modal{position:fixed;inset:0;z-index:2147483646;background:rgba(8,6,12,.62);display:flex;
   align-items:center;justify-content:center;padding:24px;}
-.fgl-hdr{display:flex;flex-direction:column;width:min(640px,92vw);max-height:82vh;background:var(--win);
-  border:1px solid var(--line2);border-radius:8px;box-shadow:0 18px 60px rgba(0,0,0,.6);overflow:hidden;}
+.fgl-hdr{display:flex;flex-direction:column;width:min(640px,92vw);max-height:82vh;background:var(--card);
+  border:1px solid var(--line);border-radius:12px;box-shadow:0 18px 60px rgba(0,0,0,.6);overflow:hidden;}
 .fgl-hdr-head{display:flex;align-items:center;justify-content:space-between;padding:11px 14px;
-  border-bottom:1px solid var(--line);color:var(--text);font-size:12px;letter-spacing:.04em;}
-.fgl-hdr-x{background:transparent;border:none;color:var(--dim);font-size:18px;line-height:1;cursor:pointer;padding:0 4px;}
-.fgl-hdr-x:hover{color:var(--gold);}
+  border-bottom:1px solid var(--line);color:var(--text);font-size:12px;font-weight:500;}
+.fgl-hdr-x{background:transparent;border:0;color:var(--faint);font-size:18px;line-height:1;cursor:pointer;padding:0 4px;border-radius:4px;}
+.fgl-hdr-x:hover{color:var(--text);}
 .fgl-hdr-body{overflow:auto;padding:8px 14px 12px;font-family:var(--mono);font-size:11px;line-height:1.55;}
 .fgl-hdr-card{display:flex;gap:7px;white-space:pre-wrap;word-break:break-word;}
-.fgl-hdr-card.comment{color:var(--dim);}
-.fgl-hdr-k{color:var(--gold);min-width:80px;flex:none;}
+.fgl-hdr-card.comment{color:var(--faint);}
+.fgl-hdr-k{color:var(--accent);min-width:80px;flex:none;}
 .fgl-hdr-eq{color:var(--faint);}
 .fgl-hdr-v{color:var(--text);}
 .fgl-hdr-c{color:var(--faint);}
 .fgl-hdr-msg{color:var(--dim);padding:14px 0;text-align:center;}
-.fgl-dr-scanning{font-size:10px;color:var(--faint);padding:6px 0;}
-.fgl-dr-track{position:relative;height:32px;}
-.fgl-hist{position:absolute;inset:0 0 8px;width:100%;height:24px;border:1px solid var(--line);border-radius:3px;background:var(--inset);}
-.fgl-dr-fill{position:absolute;bottom:8px;height:24px;background:rgba(224,173,77,.09);border-left:1px solid var(--gold);border-right:1px solid var(--gold);pointer-events:none;}
-.fgl-range{position:absolute;left:0;right:0;bottom:-3px;width:100%;height:16px;margin:0;appearance:none;background:none;pointer-events:none;}
-.fgl-range::-webkit-slider-thumb{appearance:none;pointer-events:auto;width:10px;height:17px;border-radius:2px;background:var(--gold);border:1px solid #161003;cursor:ew-resize;}
-.fgl-range::-moz-range-thumb{pointer-events:auto;width:10px;height:17px;border-radius:2px;border:1px solid #161003;background:var(--gold);cursor:ew-resize;}
-.fgl-tri{display:flex;flex-direction:column;gap:7px;}
-.fgl-tri-warn{font-size:9.5px;line-height:1.4;color:var(--gold);background:rgba(224,173,77,.08);
-  border:1px solid var(--gold-d);border-radius:4px;padding:5px 7px;}
-.fgl-tri-row{display:flex;align-items:center;gap:8px;}
-.fgl-tri-lbl{font-size:10px;color:var(--dim);min-width:62px;letter-spacing:.04em;}
-.fgl-tri-range{flex:1;appearance:none;height:3px;border-radius:2px;background:var(--line2);cursor:ew-resize;}
-.fgl-tri-range::-webkit-slider-thumb{appearance:none;width:10px;height:14px;border-radius:2px;background:var(--gold);border:1px solid #161003;cursor:ew-resize;}
-.fgl-tri-range::-moz-range-thumb{width:10px;height:14px;border-radius:2px;background:var(--gold);border:1px solid #161003;cursor:ew-resize;}
-.fgl-tri-val{font-size:9.5px;color:var(--text);font-variant-numeric:tabular-nums;min-width:42px;text-align:right;}
-.fgl-wmx{display:flex;flex-direction:column;gap:5px;margin-bottom:11px;}
-.fgl-wmx-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}
-.fgl-wmx-cap{font-size:9px;color:var(--dim);letter-spacing:.1em;text-transform:uppercase;}
-.fgl-wmx-cols,.fgl-wrow{display:grid;grid-template-columns:14px 1fr 34px 34px 34px;gap:4px;align-items:center;}
-.fgl-wmx-hd{font-size:8.5px;text-align:center;letter-spacing:.04em;}
-.fgl-wrow.off{opacity:.5;}
-.fgl-wswatch{width:9px;height:9px;border-radius:2px;border:1px solid rgba(0,0,0,.4);display:inline-block;margin-right:5px;vertical-align:middle;}
-.fgl-wlbl{font-size:9.5px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.fgl-wchk{cursor:pointer;margin:0;}
-.fgl-knob{display:block;margin:0 auto;cursor:ns-resize;touch-action:none;outline:none;overflow:visible;
-  -webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;}
-.fgl-knob-well{fill:var(--inset);stroke:var(--line);stroke-width:1;}
-.fgl-knob-track{fill:none;stroke:var(--line2);stroke-linecap:round;}
-.fgl-knob-fill{fill:none;stroke:var(--knob-color);stroke-linecap:round;
-  filter:drop-shadow(0 0 1.5px var(--knob-color));}
-.fgl-knob-notch{fill:var(--knob-color);stroke:var(--inset);stroke-width:.6;}
-.fgl-knob-num{fill:var(--text);font-family:var(--mono);font-size:9px;font-variant-numeric:tabular-nums;
-  letter-spacing:-.02em;pointer-events:none;user-select:none;}
-.fgl-knob:hover .fgl-knob-track{stroke:var(--gold-d);}
-.fgl-knob:focus-visible .fgl-knob-well{stroke:var(--gold);}
-.fgl-knob:focus-visible .fgl-knob-num{fill:var(--gold);}
-/* Dimmed (off) rows already get opacity .5 from .fgl-wrow.off; also kill the
-   channel glow so a dimmed knob reads as flat/inactive, not lit. */
-.fgl-wrow.off .fgl-knob-fill{filter:none;}
-.fgl-rainbow{background:transparent;border:1px solid var(--line2);color:var(--dim);font-family:var(--mono);
-  font-size:9px;letter-spacing:.1em;text-transform:uppercase;padding:4px 9px;border-radius:4px;cursor:pointer;}
-.fgl-rainbow:hover{border-color:var(--gold-d);color:var(--gold);}
-.fgl-tg{display:flex;align-items:center;justify-content:space-between;cursor:pointer;width:100%;
-  background:transparent;border:0;font-family:var(--mono);color:inherit;text-align:left;padding:0;}
-.fgl-tg.off,.fgl-tg:disabled{opacity:.4;cursor:not-allowed;}
-.fgl-tx{font-size:11.5px;color:var(--text);letter-spacing:.03em;}
-.fgl-switch{width:34px;height:19px;border-radius:10px;background:var(--inset);border:1px solid var(--line2);position:relative;transition:.18s;flex:none;}
-.fgl-switch::after{content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:var(--dim);transition:.18s;}
-.fgl-tg.on .fgl-switch{background:var(--gold);border-color:var(--gold);}
-.fgl-tg.on .fgl-switch::after{left:17px;background:#161003;}
-.fgl-goto-float{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:5;
-  width:min(390px,calc(100% - 24px));padding:7px;background:var(--win);border:1px solid var(--line2);
-  border-radius:6px;box-shadow:0 8px 28px rgba(0,0,0,.5);}
-.fgl-goto-hint{margin:5px 2px 1px;font-size:9.5px;letter-spacing:.05em;color:var(--dim);}
-.fgl-goto-hint.err{color:#c4543b;}
-.fgl-goto-x{background:transparent;border:none;color:var(--dim);font-size:17px;line-height:1;cursor:pointer;padding:0 3px;}
-.fgl-goto-x:hover{color:var(--gold);}
-.fgl-goto{display:flex;gap:6px;align-items:center;}
-.fgl-goto-in{flex:1;min-width:0;background:var(--inset);border:1px solid var(--line2);border-radius:4px;color:var(--text);
-  font-family:var(--mono);font-size:11px;padding:7px 8px;outline:none;}
-.fgl-goto-in::placeholder{color:var(--dim);opacity:.7;}
-.fgl-goto-in:focus{border-color:var(--gold-d);}
-.fgl-goto-in.err{border-color:#c4543b;}
-.fgl-goto-btn{background:transparent;border:1px solid var(--line2);color:var(--dim);font-family:var(--mono);
-  font-size:10px;letter-spacing:.1em;text-transform:uppercase;padding:0 12px;border-radius:4px;cursor:pointer;}
-.fgl-goto-btn:hover{border-color:var(--gold-d);color:var(--gold);}
-.fgl-menu{position:fixed;z-index:2147483647;background:var(--win);border:1px solid var(--line2);border-radius:6px;
-  padding:4px;box-shadow:0 8px 28px rgba(0,0,0,.55);}
-.fgl-menu-item{display:block;width:100%;text-align:left;background:transparent;border:none;color:var(--text);
-  font-family:var(--mono);font-size:11px;padding:7px 13px;border-radius:4px;cursor:pointer;white-space:nowrap;}
-.fgl-menu-item:hover{background:var(--inset);color:var(--gold);}
-.fgl-status{flex:none;height:29px;display:flex;align-items:center;background:#080b12;border-top:1px solid var(--line2);
-  padding:0 12px;font-size:11px;overflow:hidden;white-space:nowrap;}
-.fgl-brand{color:var(--gold);font-weight:600;letter-spacing:.16em;font-size:10.5px;}
-.fgl-item{display:flex;align-items:center;gap:6px;padding:0 13px;}
-.fgl-item i{font-style:normal;color:var(--faint);font-size:9px;letter-spacing:.14em;text-transform:uppercase;}
-.fgl-item b{font-weight:500;color:var(--text);font-variant-numeric:tabular-nums;letter-spacing:.02em;}
-.fgl-item.coord b{min-width:92px;display:inline-block;}
-.fgl-div{width:1px;height:14px;background:var(--line2);}
-.fgl-spacer{flex:1;}
+
+@media (prefers-reduced-motion:reduce){.fgl-dock,.fgl-dock.closed,.fgl-dock-tab,.fgl-switch,.fgl-switch::after{transition:none;}}
 `;
 
 export default FitsExplorer;

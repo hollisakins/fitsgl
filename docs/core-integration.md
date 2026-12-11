@@ -67,11 +67,24 @@ A deployed dataset is a static directory served over HTTP with byte-range suppor
 
 ## Easiest: drop in `<FitsExplorer>`
 
-`<FitsExplorer>` is a complete viewer: a WebGL2 canvas plus a built-in control
-panel (single/RGB band picker, stretch, colormap, black/white-point sliders with
-live histograms, north-up, catalog overlay), a left tool rail (pan, ruler, go to
-coordinates, fit, save PNG, FITS header) and a status bar. Point it at a
-`fitsgl.json` and it's interactive out of the box.
+`<FitsExplorer>` is a complete viewer: a full-bleed WebGL2 canvas with floating
+"glass" controls over it. Point it at a `fitsgl.json` and it's interactive out of
+the box.
+
+- **Band rail** (top centre) — the dataset title and a band dropdown whose first
+  entry is `RGB`. Pass `fields` / `field` / `onFieldChange` to turn the title into
+  a field dropdown (the bundled site does this from a deploy root's
+  `collection.json`).
+- **Tool rail** (left) — pan, ruler, go to coordinates, fit, save PNG, FITS header.
+- **Display + Layers dock** (right, collapsible) — single band: scale, limit
+  presets, a histogram with draggable black/white points (and typed values), and a
+  colormap dropdown with a reverse toggle. RGB has two sub-modes: *simple* (three
+  channel pickers, one shared limit range, contrast and saturation) and *trilogy*
+  (the weighted multi-band composite: per-band R/G/B weight knobs, rainbow, and
+  the trilogy tuning sliders). Layers toggles the catalog overlay, the RA/Dec
+  graticule and north-up.
+- **Status pill** (bottom centre) — RA/Dec (sexagesimal + decimal), pixel value
+  and position, zoom, the pinned target, and the ruler's separation / PA.
 
 **Go to a coordinate.** The rail's ⌖ button (or the `G` key) opens a box over the
 image; Enter reads a free-form RA/Dec (decimal degrees, `10:00:00 +02:12:00`,
@@ -85,8 +98,11 @@ Coordinates only — there is no object-name resolution.
 `Escape` returns to pan and clears the crosshair. Over the canvas: `+`/`-` zoom,
 `0`/`F` fit, `N` north-up, arrows pan.
 
-**Share a view.** Right-click the image for "Copy view link", which encodes the
-current bands, stretch, colormap, camera (sky-anchored) and pinned crosshair into
+**Copy coordinates.** Right-click the image to copy the sky position under the
+cursor, as decimal degrees or sexagesimal.
+
+**Share a view.** The same right-click menu has "Copy view link", which encodes the
+current bands, stretch, colormap (and reversal), saturation, camera (sky-anchored) and pinned crosshair into
 the URL hash. Links are built only on demand, so panning never rewrites the URL.
 
 ```tsx

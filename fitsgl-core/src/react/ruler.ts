@@ -58,7 +58,7 @@ export function measureRuler(
   return { pixelDist, sepDeg: angularSeparationDeg(sa, sb), paDeg: positionAngleDeg(sa, sb) };
 }
 
-const LINE = 'rgba(255,214,107,0.96)'; // warm gold — distinct from the bluish graticule
+const LINE = 'rgba(251,146,60,0.96)'; // the chrome accent — distinct from the slate graticule
 const HALO = 'rgba(0,0,0,0.55)'; // dark outline so the line reads over bright pixels
 
 /** Redraw the ruler into `canvas` for the viewer's current view. Clears and returns
@@ -131,8 +131,8 @@ export function drawRuler(
   let by = my - bh - 9 * dpr;
   bx = Math.min(Math.max(bx, 2 * dpr), W - bw - 2 * dpr);
   by = Math.min(Math.max(by, 2 * dpr), H - bh - 2 * dpr);
-  ctx.fillStyle = 'rgba(10,14,22,0.82)';
+  ctx.fillStyle = 'rgba(22,19,28,0.85)';
   ctx.fillRect(bx, by, bw, bh);
-  ctx.fillStyle = 'rgba(255,225,160,0.98)';
+  ctx.fillStyle = 'rgba(253,186,116,0.98)';
   lines.forEach((l, i) => ctx.fillText(l, bx + padX, by + padY + i * lh));
 }
