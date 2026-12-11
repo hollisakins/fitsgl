@@ -76,8 +76,8 @@ export function drawGraticule(canvas: HTMLCanvasElement | null, viewer: FitsView
   const raStep = niceStep(raMax - raMin);
 
   ctx.lineWidth = Math.max(1, dpr * 0.75);
-  ctx.strokeStyle = 'rgba(150,200,255,0.26)';
-  ctx.fillStyle = 'rgba(190,215,255,0.9)';
+  ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+  ctx.fillStyle = 'rgba(203,213,225,0.8)';
   ctx.font = `${Math.round(10.5 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textBaseline = 'alphabetic';
 

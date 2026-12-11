@@ -84,10 +84,6 @@ export interface ExplorerDefaultView {
  *  `handle.setTool`). `'pan'` is the default (no pointer tool installed). */
 export type PointerToolMode = 'pan' | 'ruler';
 
-/** Inspector panel ids (the registry the shell maps over) + the one nested
- *  disclosure (`display.fine`), used as keys in the persisted collapsed map. */
-export type PanelId = 'display' | 'composite' | 'view';
-
 /** The live, user-mutable view state the component holds. */
 export interface ExplorerState {
   mode: 'single' | 'rgb';
@@ -109,6 +105,11 @@ export interface ExplorerState {
   weightBands: string[];
   /** Single-band colormap (`'gray'` is the grayscale fast path). */
   colormap: ColormapName;
+  /** Flip the single-band colormap end-for-end (applied imperatively as a reversed
+   *  LUT — the controlled config only carries the colormap *name*). */
+  colormapReversed: boolean;
+  /** Composite colour saturation (RGB / weighted modes; 1 = identity, 0 = grayscale). */
+  saturation: number;
   northUp: boolean;
   overlay: boolean;
   /** RA/Dec coordinate grid (graticule) overlay. */
@@ -264,6 +265,8 @@ export function defaultExplorerState(
     weights,
     weightBands: seed.map((w) => w.band),
     colormap: dv?.colormap ?? 'gray',
+    colormapReversed: false,
+    saturation: 1,
     northUp: dv?.northUp ?? true,
     overlay: false,
     graticule: false,
@@ -449,7 +452,7 @@ export function defaultViewFromDataset(dataset: DatasetManifest): ExplorerDefaul
 }
 
 // ---------------------------------------------------------------------------
-// Band rail + tool + layout — pure UI-state decision logic for the app shell.
+// Band rail + tool + layout — pure UI-state decision logic for the floating chrome.
 // Kept here (not in explorer.tsx) so it unit-tests under Node, per the repo's
 // pure-logic / side-effect split. The band rail is modelled on the ACTIVE
 // SOURCE's bands (a "frame seam"): there is one source today, but a future
@@ -479,7 +482,7 @@ export interface BandChip {
 }
 
 /** The compact R/G/B → band mapping shown on the rail in RGB mode (selection +
- *  mode only — detailed assignment lives in the inspector's Composite panel). */
+ *  mode only — detailed assignment lives in the Display panel). */
 export interface BandRailChannel {
   role: 'r' | 'g' | 'b';
   name: string;
@@ -488,7 +491,7 @@ export interface BandRailChannel {
 
 /** Everything the band rail needs to render, derived from the active source's
  *  inventory + view state. `show` is false for a single-band dataset (the rail
- *  is hidden and the band name surfaces in the status bar instead). */
+ *  dropdown is hidden and the band name surfaces in the status pill instead). */
 export interface BandRailModel {
   show: boolean;
   mode: 'single' | 'rgb';
@@ -526,50 +529,85 @@ export function hasZscalePreset(bands: readonly ExplorerBand[], state: ExplorerS
   return names.some((n) => find(bands, n)?.zscale !== undefined);
 }
 
-// ---- inspector layout chrome (persisted to localStorage, global key) -------
+// ---- display helpers -------------------------------------------------------
 
-/** Persisted inspector/shell chrome state — width, shelved, per-section collapse.
- *  Distinct from `ExplorerState` (which is the view): this is the workspace
- *  arrangement, never part of a shareable view link. */
-export interface LayoutState {
-  /** Inspector column width in px (clamped to [MIN, MAX]). */
-  width: number;
-  /** Whole inspector collapsed to its right-edge icon rail. */
-  shelved: boolean;
-  /** Collapsed flag per panel id (and the `display.fine` nested disclosure). */
-  collapsed: Record<string, boolean>;
+/** The transfer curve to fall back to when a view leaves the trilogy composite
+ *  (trilogy is offered as the RGB sub-mode, so dropping to a single band or to
+ *  the simple 3-band composite needs a plain curve). */
+export function leaveTrilogy(stretch: StretchMode): StretchMode {
+  return stretch === 'trilogy' ? 'asinh' : stretch;
 }
 
-export const INSPECTOR_MIN_WIDTH = 244;
-export const INSPECTOR_MAX_WIDTH = 520;
-const INSPECTOR_DEFAULT_WIDTH = 320;
-const LAYOUT_SCHEMA = 1;
-
-/** Clamp (and integer-round) a proposed inspector width to the sane range. */
-export function clampInspectorWidth(px: number): number {
-  if (!Number.isFinite(px)) return INSPECTOR_DEFAULT_WIDTH;
-  return Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, Math.round(px)));
-}
-
-/** The default layout: Display open (Tier-1), Composite/View + fine-adjust
- *  collapsed (Tier-2), inspector expanded at the default width. */
-export function defaultLayoutState(): LayoutState {
+/**
+ * Select a single band from the band rail / number keys. Leaving RGB drops the
+ * trilogy composite curve (see `leaveTrilogy`); a band flip while already in
+ * single mode keeps the curve, so blinking through bands never changes the look.
+ */
+export function selectBand(state: ExplorerState, name: string): ExplorerState {
   return {
-    width: INSPECTOR_DEFAULT_WIDTH,
-    shelved: false,
-    collapsed: { display: false, composite: true, view: true, 'display.fine': true },
+    ...state,
+    mode: 'single',
+    band: name,
+    stretch: state.mode === 'rgb' ? leaveTrilogy(state.stretch) : state.stretch,
   };
+}
+
+/**
+ * The one black/white range a simple RGB composite shares across its channels:
+ * the envelope (min of mins, max of maxes) of the per-channel ranges, so no
+ * band's data is clipped. Undefined entries are skipped; null when none resolve.
+ */
+export function sharedRange(
+  ranges: ReadonlyArray<{ min: number; max: number } | undefined>,
+): { min: number; max: number } | null {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const r of ranges) {
+    if (r === undefined || !Number.isFinite(r.min) || !Number.isFinite(r.max)) continue;
+    if (r.min < min) min = r.min;
+    if (r.max > max) max = r.max;
+  }
+  return min <= max ? { min, max } : null;
+}
+
+/** Scale a range about its midpoint by a contrast factor (1 = unchanged, >1
+ *  narrows the window → more contrast). Non-positive/non-finite factors act as 1. */
+export function applyContrast(
+  base: { min: number; max: number },
+  contrast: number,
+): { min: number; max: number } {
+  const c = Number.isFinite(contrast) && contrast > 0 ? contrast : 1;
+  const mid = (base.min + base.max) / 2;
+  const half = (base.max - base.min) / 2 / c;
+  return { min: mid - half, max: mid + half };
+}
+
+// ---- layout chrome (persisted to localStorage, global key) -----------------
+
+/** Persisted shell chrome — whether the right control dock is open. Distinct
+ *  from `ExplorerState` (the view): this is the workspace arrangement, never
+ *  part of a shareable view link. */
+export interface LayoutState {
+  /** The right Display/Layers dock is slid open (false = collapsed to its tab). */
+  dockOpen: boolean;
+}
+
+const LAYOUT_SCHEMA = 2;
+
+/** The default layout: dock open. */
+export function defaultLayoutState(): LayoutState {
+  return { dockOpen: true };
 }
 
 /** Serialize layout chrome for localStorage (schema-tagged). */
 export function serializeLayoutState(state: LayoutState): string {
-  return JSON.stringify({ v: LAYOUT_SCHEMA, width: state.width, shelved: state.shelved, collapsed: state.collapsed });
+  return JSON.stringify({ v: LAYOUT_SCHEMA, dockOpen: state.dockOpen });
 }
 
 /**
  * Parse persisted layout chrome, fail-safe: any malformed/partial/hostile value
- * falls back to the default (per field), so a corrupt localStorage entry can
- * never break the shell. Unknown collapsed keys are ignored; known keys merge.
+ * (including the pre-dock schema-1 inspector layout) falls back to the default,
+ * so a corrupt localStorage entry can never break the shell.
  */
 export function parseLayoutState(raw: string | null): LayoutState {
   const base = defaultLayoutState();
@@ -582,14 +620,5 @@ export function parseLayoutState(raw: string | null): LayoutState {
   }
   if (typeof obj !== 'object' || obj === null) return base;
   const o = obj as Record<string, unknown>;
-  const width = typeof o.width === 'number' ? clampInspectorWidth(o.width) : base.width;
-  const shelved = typeof o.shelved === 'boolean' ? o.shelved : base.shelved;
-  const collapsed = { ...base.collapsed };
-  if (typeof o.collapsed === 'object' && o.collapsed !== null) {
-    const c = o.collapsed as Record<string, unknown>;
-    for (const key of Object.keys(collapsed)) {
-      if (typeof c[key] === 'boolean') collapsed[key] = c[key];
-    }
-  }
-  return { width, shelved, collapsed };
+  return { dockOpen: typeof o.dockOpen === 'boolean' ? o.dockOpen : base.dockOpen };
 }

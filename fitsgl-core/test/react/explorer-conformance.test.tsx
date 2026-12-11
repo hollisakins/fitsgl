@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, waitFor, fireEvent, within, cleanup } from '@testing-library/react';
+import { render, waitFor, within, cleanup } from '@testing-library/react';
 
 /**
  * Conformance guard for the SSG/React tier: render <FitsExplorer> (the one control
@@ -9,19 +9,19 @@ import { render, waitFor, fireEvent, within, cleanup } from '@testing-library/re
  * panel, this test is where it should be caught.
  *
  * Key -> where it surfaces (asserted below):
- *   dataset.title              -> status-bar field
- *   dataset.bands[].name       -> band identity (rail chips / RGB aria-labels)
- *   dataset.bands[].label      -> band rail chips + RGB grid heads + status bar
- *   dataset.bands[].grid.group -> RGB cross-grid greying (Composite panel)
+ *   dataset.title              -> band-rail title
+ *   dataset.bands[].name       -> band identity (band / channel <select> values)
+ *   dataset.bands[].label      -> band + channel <select> options + status pill
+ *   dataset.bands[].grid.group -> RGB cross-grid greying (Display panel channel pickers)
  *   dataset.bands[].grid.pixelScaleArcsec -> mapped via explorerBandsFromConfig (display TBD)
- *   dataset.bands[].stats.histogram -> pre-seeds the Fine-adjustment histogram (no live scan)
+ *   dataset.bands[].stats.histogram -> pre-seeds the Limits histogram (no live scan)
  *   dataset.catalog.url        -> fetched into the overlay
- *   defaultView.mode           -> band-rail mode vs RGB grid
- *   defaultView.band           -> single-band selection (status-bar band list)
- *   defaultView.r/g/b          -> RGB channel assignment (status-bar band list)
- *   defaultView.colormap       -> active colormap swatch (Display panel)
+ *   defaultView.mode           -> band dropdown value (RGB vs a band)
+ *   defaultView.band           -> single-band selection (status pill)
+ *   defaultView.r/g/b          -> RGB channel assignment (status-pill band list)
+ *   defaultView.colormap       -> colormap dropdown value (Display panel)
  *   defaultView.stretch.mode   -> imperative setStretchMode
- *   defaultView.northUp        -> North-up toggle state (View panel)
+ *   defaultView.northUp        -> North-up toggle state (Layers panel)
  *
  * <FitsExplorer> drives the real <FitsViewer> (needs WebGL2, absent in jsdom), so
  * we stub it the same way explorer.test.tsx does.
@@ -76,54 +76,21 @@ import { FitsExplorer } from '../../src/react/explorer.js';
 import { explorerBandsFromConfig } from '../../src/react/explorer-state.js';
 import type { FitsglConfig } from '../../src/index.js';
 
-const button = (root: HTMLElement, name: string): HTMLButtonElement =>
-  Array.from(root.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === name) as HTMLButtonElement;
-
 const northUpToggle = (root: HTMLElement): Element =>
   Array.from(root.querySelectorAll('.fgl-tg')).find((e) => e.textContent?.includes('North up')) as Element;
 
-/**
- * Ensure an inspector panel is open and its content present. Idempotent by design:
- * some panels auto-open on state changes (entering RGB mode auto-opens Composite,
- * explorer.tsx `openPanel('composite')`) and panel content renders only after async
- * effects settle, so a blind toggle races — if the panel is already open a toggle
- * *closes* it, and asserting right after a toggle can beat the content. This clicks
- * the header only when collapsed (aria-expanded guard, never closes) and waits until
- * `ready(root)` holds.
- */
-const openPanelUntil = async (
-  root: HTMLElement,
-  title: string,
-  ready: (root: HTMLElement) => boolean,
-): Promise<void> => {
-  await waitFor(() => {
-    if (!ready(root)) {
-      const head = Array.from(root.querySelectorAll('.fgl-panel-head')).find((h) =>
-        h.textContent?.includes(title),
-      ) as HTMLElement | undefined;
-      if (head !== undefined && head.getAttribute('aria-expanded') !== 'true') {
-        fireEvent.click(head);
-      }
-    }
-    expect(ready(root)).toBe(true);
-  });
-};
+const select = (root: HTMLElement, name: string): HTMLSelectElement =>
+  Array.from(root.querySelectorAll('select')).find((el) => el.getAttribute('aria-label') === name) as HTMLSelectElement;
 
-const hasGrid = (root: HTMLElement): boolean => root.querySelector('.fgl-grid') !== null;
-const hasNorthUp = (root: HTMLElement): boolean =>
-  Array.from(root.querySelectorAll('.fgl-tg')).some((e) => e.textContent?.includes('North up') === true);
+const option = (root: HTMLElement, name: string, value: string): HTMLOptionElement =>
+  Array.from(select(root, name).options).find((o) => o.value === value) as HTMLOptionElement;
 
-/** Expand the Display panel's collapsed "Fine adjustment" disclosure (histograms). */
-const expandFine = (root: HTMLElement): void => {
-  const head = Array.from(root.querySelectorAll('.fgl-disclose-head')).find((h) =>
-    h.textContent?.includes('Fine adjustment'),
-  ) as HTMLElement | undefined;
-  if (head !== undefined) fireEvent.click(head);
-};
+/** The band rail's composite entry (mirrors `RGB_OPTION` in explorer.tsx). */
+const RGB = '__fgl_rgb__';
 
-/** The active colormap swatch label (Display panel, single mode). */
-const activeSwatch = (root: HTMLElement): string | null =>
-  root.querySelector('.fgl-swatch.on .fgl-swatch-nm')?.textContent?.trim() ?? null;
+/** The colormap dropdown's current value (Display panel, single mode). */
+const activeColormap = (root: HTMLElement): string | null =>
+  root.querySelector('.fgl-cmap-name')?.textContent?.trim() ?? null;
 
 /** A FitsglConfig that exercises every key the contract defines. */
 const MAXIMAL_RGB: FitsglConfig = {
@@ -192,25 +159,27 @@ describe('FitsglConfig conformance (every key consumed by <FitsExplorer>)', () =
 
     // title
     expect(getByText('Conformance Field')).toBeTruthy();
-    // defaultView.r/g/b + labels -> status-bar band list shows the three labels in order
-    expect(getByText('C444·B200·A150')).toBeTruthy();
-    // defaultView.mode = rgb -> the rail shows channel pills (not single chips)
-    expect(container.querySelector('.fgl-chan')).not.toBeNull();
-    // grid.group -> cross-grid band greyed, co-gridded band selectable (Composite panel)
-    await openPanelUntil(container, 'Composite', hasGrid);
-    expect(button(container, 'R = gnd').disabled).toBe(true);
-    expect(button(container, 'R = jw_a').disabled).toBe(false);
+    // defaultView.r/g/b + labels -> status-pill band list shows the three labels in order
+    expect(container.querySelector('.fgl-status-mode')?.getAttribute('title')).toBe('C444 · B200 · A150');
+    // defaultView.mode = rgb -> the band dropdown sits on its RGB entry
+    expect(select(container, 'Band').value).toBe(RGB);
+    // defaultView.r/g/b -> the Display panel's channel pickers
+    expect(select(container, 'R channel band').value).toBe('jw_c');
+    expect(select(container, 'B channel band').value).toBe('jw_a');
+    // grid.group -> cross-grid band greyed, co-gridded band selectable
+    expect(option(container, 'R channel band', 'gnd').disabled).toBe(true);
+    expect(option(container, 'R channel band', 'jw_a').disabled).toBe(false);
+    // bands[].label -> option text
+    expect(option(container, 'R channel band', 'jw_a').textContent).toBe('A150');
     // defaultView.stretch.mode -> imperative setStretchMode
     await waitFor(() => expect(h.core.setStretchMode).toHaveBeenCalledWith('log'));
     // defaultView.northUp = false -> North-up toggle NOT on (default would be on)
-    await openPanelUntil(container, 'View', hasNorthUp);
     expect(northUpToggle(container).className).not.toContain('on');
     // dataset.catalog.url -> fetched
     expect(fetchMock).toHaveBeenCalledWith('https://example.test/catalog.csv');
-    // dataset.bands[].stats.histogram -> Fine adjustment seeded from precomputed; no live-scan placeholder
-    expandFine(container);
+    // dataset.bands[].stats.histogram -> Limits histogram seeded from precomputed; no live-scan placeholder
     await waitFor(() => expect(container.querySelector('.fgl-hist')).not.toBeNull());
-    expect(container.querySelector('.fgl-dr-scanning')).toBeNull();
+    expect(container.querySelector('.fgl-scanning')).toBeNull();
   });
 
   it('consumes every key of a maximal single-band config', async () => {
@@ -219,22 +188,17 @@ describe('FitsglConfig conformance (every key consumed by <FitsExplorer>)', () =
 
     // title
     expect(getByText('Single Field')).toBeTruthy();
-    // defaultView.mode = single + defaultView.band -> a single-band dataset hides the
-    // rail; the band identity surfaces in the status-bar band list instead.
-    expect(container.querySelector('.fgl-bandrail')).toBeNull();
-    // The band identity surfaces in the status-bar band list. (It also appears in
-    // the Display panel's per-band stretch row, so scope the assertion to the
-    // status bar rather than the whole render — document.body-scoped or
-    // whole-container queries race with that second, post-readyTick node.)
+    // defaultView.mode = single + defaultView.band -> a single-band dataset has no
+    // band dropdown; the band identity surfaces in the status pill instead.
+    expect(select(container, 'Band')).toBeUndefined();
     await waitFor(() =>
-      expect(within(container.querySelector('.fgl-status') as HTMLElement).getByText('B200')).toBeTruthy(),
+      expect(within(container.querySelector('.fgl-status') as HTMLElement).getByText(/B200/)).toBeTruthy(),
     );
-    // defaultView.colormap -> active colormap swatch (Display panel, default-open)
-    expect(activeSwatch(container)).toBe('viridis');
+    // defaultView.colormap -> the colormap dropdown's value (Display panel)
+    expect(activeColormap(container)).toBe('viridis');
     // defaultView.stretch.mode
     await waitFor(() => expect(h.core.setStretchMode).toHaveBeenCalledWith('asinh'));
-    // defaultView.northUp = true -> North-up toggle on (View panel)
-    await openPanelUntil(container, 'View', hasNorthUp);
+    // defaultView.northUp = true -> North-up toggle on (Layers panel)
     expect(northUpToggle(container).className).toContain('on');
   });
 

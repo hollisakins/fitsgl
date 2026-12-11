@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FitsExplorer } from '@fitsgl/core/react';
+import { FitsExplorer, type ExplorerField } from '@fitsgl/core/react';
 import {
   formatDec,
   formatRA,
@@ -84,6 +84,29 @@ function overrideFieldHref(name: string): string {
   return `${u.pathname}${u.search}`;
 }
 
+/**
+ * This field's place in a multi-field deploy, for the band rail's field dropdown.
+ *
+ * A field dir sits one level under the deploy root, whose `collection.json` lists
+ * its siblings — so probe `../collection.json` and offer the switcher only when
+ * that collection actually names THIS directory (an unrelated collection further
+ * up the path, or a standalone dataset, yields none). Best-effort: any failure
+ * just means no dropdown.
+ */
+const PARENT_COLLECTION_URL = new URL('../collection.json', DATASET_BASE).href;
+const FIELD_SLUG = decodeURIComponent(DATASET_BASE.replace(/\/$/, '').split('/').pop() ?? '');
+
+/** Where picking a sibling field goes: its own subdirectory under the deploy root
+ *  (or, on the dev/preview app, this page with `?dataset=` swapped to it). */
+function siblingFieldHref(name: string): string {
+  const target = new URL(`../${encodeURIComponent(name)}/`, DATASET_BASE).href;
+  if (!DATASET_OVERRIDE) return target;
+  const u = new URL(window.location.href);
+  u.searchParams.set('dataset', target);
+  u.hash = ''; // a shared view link is per-field
+  return `${u.pathname}${u.search}`;
+}
+
 function tooltip(m: ResolvedMarker): string {
   const lines = [m.id];
   if (m.ra !== null && m.dec !== null) lines.push(`${formatRA(m.ra)} ${formatDec(m.dec)}`);
@@ -99,6 +122,26 @@ type Resolved =
 export function App() {
   const [state, setState] = useState<Resolved | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [siblings, setSiblings] = useState<ExplorerField[] | null>(null);
+
+  // Field page only: look for the deploy root's collection to offer a field switcher.
+  const isField = state?.kind === 'field';
+  useEffect(() => {
+    if (!isField || PARENT_COLLECTION_URL === COLLECTION_URL) return;
+    let live = true;
+    loadCollection(PARENT_COLLECTION_URL)
+      .then((collection) => {
+        if (!live || collection === null) return;
+        if (!collection.fields.some((f) => f.name === FIELD_SLUG)) return;
+        setSiblings(collection.fields.map((f) => ({ name: f.name, label: f.title ?? f.name })));
+      })
+      .catch(() => {
+        /* no switcher if the parent collection is unreadable */
+      });
+    return () => {
+      live = false;
+    };
+  }, [isField]);
 
   useEffect(() => {
     let live = true;
@@ -143,6 +186,11 @@ export function App() {
   return (
     <FitsExplorer
       config={state.config}
+      fields={siblings ?? undefined}
+      field={FIELD_SLUG}
+      onFieldChange={(name) => {
+        if (name !== FIELD_SLUG) window.location.assign(siblingFieldHref(name));
+      }}
       tileOptions={TILE_OPTIONS}
       markerTooltip={tooltip}
       onError={(e) => setError(e instanceof Error ? e.message : String(e))}

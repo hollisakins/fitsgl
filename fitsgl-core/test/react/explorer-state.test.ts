@@ -3,8 +3,8 @@ import {
   activeBandNames,
   bandForRole,
   bandRailModel,
+  applyContrast,
   canComposite,
-  clampInspectorWidth,
   defaultExplorerState,
   defaultLayoutState,
   defaultViewFromConfig,
@@ -16,13 +16,14 @@ import {
   hasZscalePreset,
   isBandSelectableForRgb,
   isTrilogyComposite,
+  leaveTrilogy,
   parseLayoutState,
   planGoTo,
   rainbowAction,
   rgbActiveGroup,
+  selectBand,
   serializeLayoutState,
-  INSPECTOR_MAX_WIDTH,
-  INSPECTOR_MIN_WIDTH,
+  sharedRange,
   trilogyComposite,
   type ExplorerBand,
   type ExplorerState,
@@ -430,29 +431,66 @@ describe('hasZscalePreset', () => {
 });
 
 describe('layout state (chrome persistence)', () => {
-  it('clamps inspector width to the sane range and rounds', () => {
-    expect(clampInspectorWidth(10)).toBe(INSPECTOR_MIN_WIDTH);
-    expect(clampInspectorWidth(9999)).toBe(INSPECTOR_MAX_WIDTH);
-    expect(clampInspectorWidth(300.6)).toBe(301);
-    expect(clampInspectorWidth(Number.NaN)).toBeGreaterThanOrEqual(INSPECTOR_MIN_WIDTH);
-  });
-
   it('round-trips through serialize/parse', () => {
-    const s = { ...defaultLayoutState(), width: 410, shelved: true, collapsed: { display: true, composite: false, view: true, 'display.fine': false } };
+    const s = { ...defaultLayoutState(), dockOpen: false };
     expect(parseLayoutState(serializeLayoutState(s))).toEqual(s);
   });
 
-  it('falls back to defaults for null / malformed / partial input', () => {
+  it('falls back to defaults for null / malformed / legacy input', () => {
     const d = defaultLayoutState();
+    expect(d.dockOpen).toBe(true);
     expect(parseLayoutState(null)).toEqual(d);
     expect(parseLayoutState('not json')).toEqual(d);
     expect(parseLayoutState('123')).toEqual(d);
-    // partial: width applied + clamped, unknown collapsed keys ignored, known merged
-    const partial = parseLayoutState(JSON.stringify({ width: 5000, collapsed: { view: false, bogus: true } }));
-    expect(partial.width).toBe(INSPECTOR_MAX_WIDTH);
-    expect(partial.shelved).toBe(d.shelved);
-    expect(partial.collapsed.view).toBe(false);
-    expect(partial.collapsed).not.toHaveProperty('bogus');
+    expect(parseLayoutState(JSON.stringify({ dockOpen: 'yes' }))).toEqual(d);
+    // the pre-dock schema-1 inspector layout carries no dockOpen -> default
+    expect(parseLayoutState(JSON.stringify({ v: 1, width: 410, shelved: true, collapsed: {} }))).toEqual(d);
+  });
+});
+
+describe('selectBand / leaveTrilogy', () => {
+  it('drops the trilogy composite curve when leaving RGB for a single band', () => {
+    const rgb: ExplorerState = { ...defaultExplorerState(BANDS), mode: 'rgb', stretch: 'trilogy' };
+    const next = selectBand(rgb, BANDS[1].name);
+    expect(next.mode).toBe('single');
+    expect(next.band).toBe(BANDS[1].name);
+    expect(next.stretch).toBe('asinh');
+  });
+
+  it('keeps a non-trilogy curve, and keeps any curve on a single->single flip', () => {
+    const rgb: ExplorerState = { ...defaultExplorerState(BANDS), mode: 'rgb', stretch: 'log' };
+    expect(selectBand(rgb, BANDS[0].name).stretch).toBe('log');
+    const single: ExplorerState = { ...defaultExplorerState(BANDS), mode: 'single', stretch: 'trilogy' };
+    expect(selectBand(single, BANDS[1].name).stretch).toBe('trilogy');
+  });
+
+  it('leaveTrilogy only rewrites trilogy', () => {
+    expect(leaveTrilogy('trilogy')).toBe('asinh');
+    expect(leaveTrilogy('sqrt')).toBe('sqrt');
+  });
+});
+
+describe('sharedRange / applyContrast (simple-RGB shared limits)', () => {
+  it('is the envelope of the per-channel ranges, skipping unresolved ones', () => {
+    expect(sharedRange([{ min: 1, max: 5 }, undefined, { min: -2, max: 3 }])).toEqual({ min: -2, max: 5 });
+    expect(sharedRange([undefined, undefined])).toBeNull();
+    expect(sharedRange([{ min: Number.NaN, max: 1 }])).toBeNull();
+  });
+
+  it('scales a range about its midpoint', () => {
+    expect(applyContrast({ min: 0, max: 10 }, 1)).toEqual({ min: 0, max: 10 });
+    expect(applyContrast({ min: 0, max: 10 }, 2)).toEqual({ min: 2.5, max: 7.5 });
+    expect(applyContrast({ min: 0, max: 10 }, 0.5)).toEqual({ min: -5, max: 15 });
+    // a degenerate factor acts as the identity rather than exploding the range
+    expect(applyContrast({ min: 0, max: 10 }, 0)).toEqual({ min: 0, max: 10 });
+  });
+});
+
+describe('defaultExplorerState — display extras', () => {
+  it('starts with a forward colormap and neutral saturation', () => {
+    const s = defaultExplorerState(BANDS);
+    expect(s.colormapReversed).toBe(false);
+    expect(s.saturation).toBe(1);
   });
 });
 

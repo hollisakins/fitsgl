@@ -551,7 +551,7 @@ export default FitsViewerComponent;
 // last so this module's `FitsViewer` binding is defined before `./explorer` (which
 // imports it) is evaluated by this re-export.
 export { FitsExplorer } from './explorer.js';
-export type { FitsExplorerProps } from './explorer.js';
+export type { ExplorerField, FitsExplorerProps } from './explorer.js';
 // Standalone display controls for hosts building their own chrome around
 // `<FitsViewer>` (e.g. CAMPFIRE's map display panel): the rotary weight knob,
 // the trilogy noise/saturation sliders, and the per-band weight matrix. Each

@@ -29,6 +29,10 @@ export interface ShareState {
   w?: Array<[string, number, number, number]>;
   /** Colormap name. */
   cm?: string;
+  /** Colormap reversed: 1 on (omitted = forward). */
+  cr?: 0 | 1;
+  /** Composite colour saturation (omitted = 1, the identity). */
+  sat?: number;
   /** North-up: 1 on, 0 off. */
   n?: 0 | 1;
   /** Coordinate grid (graticule): 1 on, 0 off. */
