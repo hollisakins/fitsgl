@@ -98,7 +98,10 @@ Coordinates only — there is no object-name resolution.
 `Escape` returns to pan and clears the crosshair. Over the canvas: `+`/`-` zoom,
 `0`/`F` fit, `N` north-up, arrows pan.
 
-**Share a view.** Right-click the image for "Copy view link", which encodes the
+**Copy coordinates.** Right-click the image to copy the sky position under the
+cursor, as decimal degrees or sexagesimal.
+
+**Share a view.** The same right-click menu has "Copy view link", which encodes the
 current bands, stretch, colormap (and reversal), saturation, camera (sky-anchored) and pinned crosshair into
 the URL hash. Links are built only on demand, so panning never rewrites the URL.
 

@@ -10,6 +10,7 @@ import {
   defaultViewFromConfig,
   defaultViewFromDataset,
   deriveViewerConfig,
+  enterRgb,
   explorerBandsFromConfig,
   explorerBandsFromDataset,
   gridGroupOf,
@@ -462,6 +463,36 @@ describe('selectBand / leaveTrilogy', () => {
     expect(selectBand(rgb, BANDS[0].name).stretch).toBe('log');
     const single: ExplorerState = { ...defaultExplorerState(BANDS), mode: 'single', stretch: 'trilogy' };
     expect(selectBand(single, BANDS[1].name).stretch).toBe('trilogy');
+  });
+
+  it('returns to the trilogy composite (weights + knobs intact) on re-entering RGB', () => {
+    const rgb: ExplorerState = {
+      ...defaultExplorerState(BANDS),
+      mode: 'rgb',
+      stretch: 'trilogy',
+      weights: { [BANDS[0].name]: [0.2, 0.4, 1] },
+      weightBands: [BANDS[0].name],
+      trilogyParams: { ...defaultExplorerState(BANDS).trilogyParams, noiselum: 0.3 },
+    };
+    const single = selectBand(selectBand(rgb, BANDS[1].name), BANDS[2].name); // blink through bands
+    expect(single.stretch).toBe('asinh');
+    const back = enterRgb(single);
+    expect(back.mode).toBe('rgb');
+    expect(back.stretch).toBe('trilogy');
+    expect(back.weights).toEqual(rgb.weights);
+    expect(back.weightBands).toEqual(rgb.weightBands);
+    expect(back.trilogyParams.noiselum).toBe(0.3);
+    expect(back.resumeTrilogy).toBe(false);
+  });
+
+  it('does not resurrect trilogy when RGB was left on the simple composite', () => {
+    const rgb: ExplorerState = { ...defaultExplorerState(BANDS), mode: 'rgb', stretch: 'trilogy' };
+    // trilogy -> single -> RGB (trilogy) -> switch to simple -> single -> RGB
+    const simple: ExplorerState = { ...enterRgb(selectBand(rgb, BANDS[0].name)), stretch: 'sqrt' };
+    const back = enterRgb(selectBand(simple, BANDS[0].name));
+    expect(back.stretch).toBe('sqrt');
+    // already in RGB: untouched
+    expect(enterRgb(rgb)).toBe(rgb);
   });
 
   it('leaveTrilogy only rewrites trilogy', () => {

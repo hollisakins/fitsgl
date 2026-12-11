@@ -354,6 +354,21 @@ describe('<FitsExplorer>', () => {
     expect(select(container, 'R channel band')).toBeUndefined();
   });
 
+  it('opens the right-click menu with just the view link when there is no sky position', async () => {
+    const { container } = render(<FitsExplorer bands={BANDS} />);
+    await waitFor(() => expect(container.querySelector('[data-testid="viewer"]')).not.toBeNull());
+    const stage = container.querySelector('.fgl-stage') as HTMLElement;
+    // No cursor readout yet (no sky position): only the link is offered.
+    act(() => {
+      fireEvent.contextMenu(stage, { clientX: 40, clientY: 40 });
+    });
+    expect(container.querySelectorAll('.fgl-menu-item').length).toBe(1);
+    act(() => {
+      fireEvent.mouseDown(window);
+    });
+    expect(container.querySelector('.fgl-menu')).toBeNull();
+  });
+
   it('offers a field dropdown when the host supplies sibling fields', async () => {
     const onFieldChange = vi.fn();
     const { container } = render(

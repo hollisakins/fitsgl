@@ -92,6 +92,14 @@ export interface ExplorerState {
   /** RGB channel assignment (always populated within one grid group). */
   rgb: { r: string; g: string; b: string };
   stretch: StretchMode;
+  /**
+   * Whether the RGB composite was on the trilogy sub-mode when the view last left
+   * RGB for a single band. Leaving RGB drops the trilogy curve (a single band
+   * takes a plain one), so this is what lets returning to RGB land back on the
+   * trilogy composite — with its weights and knobs, which are never cleared —
+   * instead of the simple one. Session memory, not part of a shared link.
+   */
+  resumeTrilogy: boolean;
   /** Trilogy knobs (noiselum/satpercent/noisesig/noisesig0), used when `stretch` is `trilogy`. */
   trilogyParams: TrilogyParams;
   /**
@@ -261,6 +269,7 @@ export function defaultExplorerState(
     band,
     rgb: defaultTriple(bands, dv),
     stretch: dv?.stretch ?? 'asinh',
+    resumeTrilogy: false,
     trilogyParams: { ...DEFAULT_TRILOGY_PARAMS, ...dv?.trilogy },
     weights,
     weightBands: seed.map((w) => w.band),
@@ -540,15 +549,34 @@ export function leaveTrilogy(stretch: StretchMode): StretchMode {
 
 /**
  * Select a single band from the band rail / number keys. Leaving RGB drops the
- * trilogy composite curve (see `leaveTrilogy`); a band flip while already in
+ * trilogy composite curve (see `leaveTrilogy`) but remembers it was on
+ * (`resumeTrilogy`) so `enterRgb` can restore it; a band flip while already in
  * single mode keeps the curve, so blinking through bands never changes the look.
  */
 export function selectBand(state: ExplorerState, name: string): ExplorerState {
+  if (state.mode !== 'rgb') return { ...state, mode: 'single', band: name };
   return {
     ...state,
     mode: 'single',
     band: name,
-    stretch: state.mode === 'rgb' ? leaveTrilogy(state.stretch) : state.stretch,
+    stretch: leaveTrilogy(state.stretch),
+    resumeTrilogy: state.stretch === 'trilogy',
+  };
+}
+
+/**
+ * Enter RGB mode from the band rail. If the composite was on trilogy when the
+ * view last left RGB, return to it — the weights and trilogy knobs were kept, so
+ * the composite comes back exactly as it was (e.g. the producer's default).
+ * Otherwise the current curve carries over. A no-op when already in RGB.
+ */
+export function enterRgb(state: ExplorerState): ExplorerState {
+  if (state.mode === 'rgb') return state;
+  return {
+    ...state,
+    mode: 'rgb',
+    stretch: state.resumeTrilogy ? 'trilogy' : state.stretch,
+    resumeTrilogy: false,
   };
 }
 

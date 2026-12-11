@@ -70,6 +70,7 @@ import {
   defaultExplorerState,
   defaultViewFromConfig,
   deriveViewerConfig,
+  enterRgb,
   explorerBandsFromConfig,
   groupBands,
   hasZscalePreset,
@@ -1342,7 +1343,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const [narrow, setNarrow] = useState(false);
   const [narrowOpen, setNarrowOpen] = useState(false);
   const [readyTick, setReadyTick] = useState(0);
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; sky: { ra: number; dec: number } | null } | null>(null);
   const [headerOpen, setHeaderOpen] = useState(false);
   // The decorative boot overlay: shown until the first frame draws, replayed when
   // the band set reloads (a band change tears down the viewer + refetches pyramids,
@@ -1865,7 +1866,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   // Band-rail intent: the band dropdown's RGB entry enters composite mode, a band
   // name drops to single mode on it.
   const onSelectDisplay = (value: string): void =>
-    setState((s) => (value === RGB_OPTION ? (s.mode === 'rgb' ? s : { ...s, mode: 'rgb' }) : selectBand(s, value)));
+    setState((s) => (value === RGB_OPTION ? enterRgb(s) : selectBand(s, value)));
   const setStretch = (mode: StretchMode): void => setState((s) => ({ ...s, stretch: mode }));
   /** Switch between the simple 3-band composite and the weighted trilogy. */
   const setRgbSubMode = (m: 'simple' | 'trilogy'): void =>
@@ -1927,11 +1928,15 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const containerStyle =
     props.style === undefined ? ROOT_STYLE : { ...ROOT_STYLE, ...props.style };
 
-  // Right-click over the image opens the share menu. The chrome floats as siblings
-  // of the stage, so this only ever fires over real image pixels.
+  // Right-click over the image opens the context menu (copy coordinates / view
+  // link). The chrome floats as siblings of the stage, so this only ever fires over
+  // the image area. The sky position is the cursor readout at that moment — null
+  // without a WCS, in which case the menu offers only the link.
   const onStageContextMenu = (e: ReactMouseEvent): void => {
     e.preventDefault();
-    setMenu({ x: e.clientX, y: e.clientY });
+    const c = readout.cursor;
+    const sky = c !== null && c.ra !== null && c.dec !== null ? { ra: c.ra, dec: c.dec } : null;
+    setMenu({ x: e.clientX, y: e.clientY, sky });
   };
 
   const rail = bandRailModel(bands, state);
@@ -2257,7 +2262,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
       />
 
       {menu !== null && (
-        <ShareMenu x={menu.x} y={menu.y} onCopy={makeShareUrl} onClose={() => setMenu(null)} />
+        <ContextMenu x={menu.x} y={menu.y} sky={menu.sky} onCopyLink={makeShareUrl} onClose={() => setMenu(null)} />
       )}
       {headerOpen && headerUrl !== null && (
         <HeaderPanel url={headerUrl} title={headerLabel} onClose={() => setHeaderOpen(false)} />
@@ -2400,20 +2405,38 @@ function GotoOverlay({
   );
 }
 
-/** The right-click menu: a single "Copy view link" action that builds a shareable
- *  URL on demand (the URL is never live-updated). Closes on any outside interaction. */
-function ShareMenu({
+/**
+ * The right-click menu over the image: copy the sky position under the cursor
+ * (decimal degrees or sexagesimal — each item previews exactly what it copies),
+ * and "Copy view link", which builds a shareable URL on demand (the URL is never
+ * live-updated). The coordinate group is omitted when the click had no sky
+ * position (no WCS). Closes on any outside interaction.
+ */
+function ContextMenu({
   x,
   y,
-  onCopy,
+  sky,
+  onCopyLink,
   onClose,
 }: {
   x: number;
   y: number;
-  onCopy: () => string;
+  sky: { ra: number; dec: number } | null;
+  onCopyLink: () => string;
   onClose: () => void;
 }): JSX.Element {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState({ x, y });
+  // Keep the menu inside the viewport (it is `position: fixed`).
+  useEffect(() => {
+    const el = ref.current;
+    if (el === null) return;
+    const r = el.getBoundingClientRect();
+    const nx = x + r.width > window.innerWidth ? Math.max(0, x - r.width) : x;
+    const ny = y + r.height > window.innerHeight ? Math.max(0, y - r.height) : y;
+    setPos({ x: nx, y: ny });
+  }, [x, y]);
   useEffect(() => {
     window.addEventListener('mousedown', onClose);
     window.addEventListener('keydown', onClose);
@@ -2424,24 +2447,42 @@ function ShareMenu({
       window.removeEventListener('blur', onClose);
     };
   }, [onClose]);
-  const copy = (): void => {
-    const url = onCopy();
+  const copy = (key: string, text: string): void => {
     const done = (): void => {
-      setCopied(true);
-      window.setTimeout(onClose, 900);
+      setCopied(key);
+      window.setTimeout(onClose, 700);
     };
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText !== undefined) {
-      navigator.clipboard.writeText(url).then(done, done);
+      navigator.clipboard.writeText(text).then(done, done);
     } else {
       done();
     }
   };
+  const decimal = sky !== null ? `${sky.ra.toFixed(6)} ${sky.dec.toFixed(6)}` : '';
+  const sexagesimal = sky !== null ? `${formatRA(sky.ra)} ${formatDec(sky.dec)}` : '';
+  const item = (key: string, label: string, text: () => string, detail?: string): JSX.Element => (
+    <button type="button" className="fgl-menu-item" onClick={() => copy(key, text())}>
+      <span>{copied === key ? 'Copied ✓' : label}</span>
+      {detail !== undefined && <span className="fgl-menu-detail">{detail}</span>}
+    </button>
+  );
   return (
     // Stop mousedown from reaching the window closer so the click lands on the item.
-    <div className="fgl-menu" style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()}>
-      <button type="button" className="fgl-menu-item" onClick={copy}>
-        {copied ? 'Link copied ✓' : 'Copy view link'}
-      </button>
+    <div
+      ref={ref}
+      className="fgl-menu"
+      role="menu"
+      style={{ left: pos.x, top: pos.y }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      {sky !== null && (
+        <>
+          {item('decimal', 'Copy coordinates (decimal)', () => decimal, decimal)}
+          {item('sexagesimal', 'Copy coordinates (sexagesimal)', () => sexagesimal, sexagesimal)}
+          <div className="fgl-menu-sep" />
+        </>
+      )}
+      {item('link', 'Copy view link', onCopyLink)}
     </div>
   );
 }
@@ -2908,12 +2949,15 @@ select.fgl-inset{cursor:pointer;}
 @media (max-width:1100px){.fgl-status-deg,.fgl-item.pix{display:none;}}
 @media (max-width:640px){.fgl-status{gap:10px;padding:6px 10px;font-size:11px;}.fgl-status-mode,.fgl-item.val{display:none;}}
 
-/* ---- right-click share menu -------------------------------------------- */
+/* ---- right-click context menu ------------------------------------------ */
 .fgl-menu{position:fixed;z-index:2147483647;background:var(--card);border:1px solid var(--line);border-radius:8px;
   padding:4px;box-shadow:0 20px 25px -5px rgba(0,0,0,.45),0 8px 10px -6px rgba(0,0,0,.4);}
-.fgl-menu-item{display:block;width:100%;text-align:left;background:transparent;border:0;color:var(--text);
-  font-size:12px;padding:6px 12px;border-radius:5px;cursor:pointer;white-space:nowrap;}
-.fgl-menu-item:hover{background:var(--card-hover);color:var(--accent);}
+.fgl-menu{min-width:220px;}
+.fgl-menu-item{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;background:transparent;border:0;
+  color:var(--text);font-size:12px;padding:6px 12px;border-radius:5px;cursor:pointer;white-space:nowrap;}
+.fgl-menu-item:hover{background:var(--card-hover);}
+.fgl-menu-detail{font-family:var(--mono);font-size:10px;color:var(--faint);}
+.fgl-menu-sep{margin:4px 0;border-top:1px solid var(--line);}
 
 /* ---- FITS header modal -------------------------------------------------- */
 .fgl-modal{position:fixed;inset:0;z-index:2147483646;background:rgba(8,6,12,.62);display:flex;
