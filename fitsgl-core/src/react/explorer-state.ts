@@ -118,6 +118,9 @@ export interface ExplorerState {
   colormapReversed: boolean;
   /** Composite colour saturation (RGB / weighted modes; 1 = identity, 0 = grayscale). */
   saturation: number;
+  /** Composite colour temperature / white balance (RGB / weighted modes; 0 = identity,
+   *  >0 warm, <0 cool). */
+  temperature: number;
   northUp: boolean;
   overlay: boolean;
   /** RA/Dec coordinate grid (graticule) overlay. */
@@ -276,6 +279,7 @@ export function defaultExplorerState(
     colormap: dv?.colormap ?? 'gray',
     colormapReversed: false,
     saturation: 1,
+    temperature: 0,
     northUp: dv?.northUp ?? true,
     overlay: false,
     graticule: false,

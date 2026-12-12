@@ -387,3 +387,27 @@ export function applySaturation(
   const mix = (c: number): number => Math.min(1, Math.max(0, lum + (c - lum) * saturation));
   return [mix(rgb[0]), mix(rgb[1]), mix(rgb[2])];
 }
+
+/**
+ * Per-unit-temperature channel gain: at `temperature = ±1` red is scaled by
+ * `1 ± TEMPERATURE_GAIN` and blue by `1 ∓ TEMPERATURE_GAIN` (green fixed), so
+ * the mean gain is always exactly 1 and overall brightness is preserved.
+ */
+export const TEMPERATURE_GAIN = 0.3;
+
+/**
+ * CPU reference of the shader's composite color temperature (`temperatureRGB`
+ * in `tile.frag.ts` — the non-drift rule): a warm/cool white-balance shift that
+ * scales R by `1 + g·t` and B by `1 − g·t` (`g = TEMPERATURE_GAIN`), then clamps
+ * to [0,1]. `0` is the exact identity, `>0` warms (redder), `<0` cools (bluer).
+ * Applied post-stretch, after `applySaturation`, to composite pixels only.
+ */
+export function applyTemperature(
+  rgb: readonly [number, number, number],
+  temperature: number,
+): [number, number, number] {
+  if (temperature === 0) return [rgb[0], rgb[1], rgb[2]];
+  const c = (v: number): number => Math.min(1, Math.max(0, v));
+  const d = TEMPERATURE_GAIN * temperature;
+  return [c(rgb[0] * (1 + d)), c(rgb[1]), c(rgb[2] * (1 - d))];
+}

@@ -28,7 +28,7 @@
  * the GLSL curve and the TS reference cannot drift.
  */
 
-import { ASINH_SOFTENING, LOG_SOFTENING, MAX_BANDS } from '../stretch.js';
+import { ASINH_SOFTENING, LOG_SOFTENING, MAX_BANDS, TEMPERATURE_GAIN } from '../stretch.js';
 
 /** Format a JS number as a GLSL `float` literal (always with a decimal point). */
 function glslFloat(n: number): string {
@@ -73,6 +73,7 @@ uniform float u_opacity;    // crossfade-in ramp (1 = fully settled); scales alp
 uniform float u_trilogyK;   // trilogy softening (mode 3); solved on the host from noiselum
 uniform float u_trilogyLsat;// trilogy RGB: bias-subtracted luminance mapping to 1
 uniform float u_saturation; // composite color saturation (1 = identity, 0 = grayscale)
+uniform float u_temperature;// composite white balance (0 = identity, >0 warm, <0 cool)
 uniform vec3 u_bg;          // opaque background colour; NaN/no-data pixels emit this
 
 // Declared before the uniform block below: GLSL ES requires the array-size
@@ -90,6 +91,7 @@ uniform vec3 u_weightSum;            // host-precomputed Σ weights per channel
 
 const float LOG_A = ${glslFloat(LOG_SOFTENING)};
 const float ASINH_A = ${glslFloat(ASINH_SOFTENING)};
+const float TEMPERATURE_GAIN = ${glslFloat(TEMPERATURE_GAIN)};
 
 in vec2 v_uv;
 out vec4 outColor;
@@ -124,6 +126,19 @@ vec3 saturateRGB(vec3 c) {
   if (u_saturation == 1.0) return c;
   float lum = (c.r + c.g + c.b) / 3.0;
   return clamp(mix(vec3(lum), c, u_saturation), 0.0, 1.0);
+}
+
+// Composite white balance: R gains 1 + g*t, B gains 1 - g*t (mean gain 1, so
+// brightness holds). 0 = identity. Mirrors stretch.ts applyTemperature.
+vec3 temperatureRGB(vec3 c) {
+  if (u_temperature == 0.0) return c;
+  float d = TEMPERATURE_GAIN * u_temperature;
+  return clamp(c * vec3(1.0 + d, 1.0, 1.0 - d), 0.0, 1.0);
+}
+
+// The post-stretch composite color pipeline: saturation, then temperature.
+vec3 colorAdjust(vec3 c) {
+  return temperatureRGB(saturateRGB(c));
 }
 
 // Sample band texture \`idx\` from the sampler array via literal-constant indices
@@ -164,13 +179,13 @@ void main() {
         clamp(rb * scale, 0.0, 1.0),
         clamp(gb * scale, 0.0, 1.0),
         clamp(bb * scale, 0.0, 1.0));
-      outColor = vec4(saturateRGB(tri), u_opacity);
+      outColor = vec4(colorAdjust(tri), u_opacity);
       return;
     }
     float rs = rn ? 0.0 : scaleChannel(r, u_minRGB.r, u_maxRGB.r, u_trilogyK);
     float gs = gn ? 0.0 : scaleChannel(g, u_minRGB.g, u_maxRGB.g, u_trilogyK);
     float bs = bn ? 0.0 : scaleChannel(b, u_minRGB.b, u_maxRGB.b, u_trilogyK);
-    outColor = vec4(saturateRGB(vec3(rs, gs, bs)), u_opacity);
+    outColor = vec4(colorAdjust(vec3(rs, gs, bs)), u_opacity);
     return;
   }
 
@@ -202,7 +217,7 @@ void main() {
       u_weightSum.r > 0.0 ? num.r / u_weightSum.r : 0.0,
       u_weightSum.g > 0.0 ? num.g / u_weightSum.g : 0.0,
       u_weightSum.b > 0.0 ? num.b / u_weightSum.b : 0.0);
-    outColor = vec4(saturateRGB(clamp(rgb, 0.0, 1.0)), u_opacity);
+    outColor = vec4(colorAdjust(clamp(rgb, 0.0, 1.0)), u_opacity);
     return;
   }
 

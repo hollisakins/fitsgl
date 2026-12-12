@@ -17,7 +17,7 @@
  *    carries only bands + view + north-up; `<FitsViewer>` auto-stretches a freshly
  *    switched source, which the explorer reads back (`autoStretch` +
  *    `visibleHistogram`) to seed its handles. Colormap reversal, composite
- *    saturation and the trilogy weights ride the same imperative path.
+ *    saturation/temperature and the trilogy weights ride the same imperative path.
  *  - the pure decision logic (grid grouping, config derivation, shared-range and
  *    contrast math) lives in `./explorer-state` so it tests under Node.
  */
@@ -146,6 +146,7 @@ function applyShareToState(
   }
   if (u.cr === 0 || u.cr === 1) next.colormapReversed = u.cr === 1;
   if (fin(u.sat) && u.sat >= 0 && u.sat <= 4) next.saturation = u.sat;
+  if (fin(u.temp) && u.temp >= -1 && u.temp <= 1) next.temperature = u.temp;
   if (u.n === 0 || u.n === 1) next.northUp = u.n === 1;
   if (u.g === 0 || u.g === 1) next.graticule = u.g === 1;
   if (
@@ -485,7 +486,7 @@ function LimitsControl({
   );
 }
 
-/** A labelled slider row (contrast / saturation). Double-click resets to `neutral`. */
+/** A labelled slider row (contrast / saturation / temperature). Double-click resets to `neutral`. */
 function SliderRow({
   label,
   value,
@@ -1361,11 +1362,12 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const [limits, setLimits] = useState<Record<string, { min: number; max: number }>>({});
   const [histos, setHistos] = useState<Record<string, BandHistogram>>(() => precomputedHistos(bands));
   const [markers, setMarkers] = useState<MarkerInput[]>(Array.isArray(catalogSource) ? catalogSource : []);
-  // Simple-RGB contrast: narrows/widens the shared limits about their midpoint.
-  // Transient tuning (not view state): it is a modifier of the limits, which are
-  // themselves imperative. `rgbBaseRef` is the contrast=1 baseline it scales from.
+  // Contrast (single-band + simple RGB): narrows/widens the limits about their
+  // midpoint. Transient tuning (not view state): it is a modifier of the limits,
+  // which are themselves imperative. `contrastBaseRef` is the contrast=1 baseline
+  // it scales from (the single band's range, or the shared RGB range).
   const [contrast, setContrast] = useState(1);
-  const rgbBaseRef = useRef<{ min: number; max: number } | null>(null);
+  const contrastBaseRef = useRef<{ min: number; max: number } | null>(null);
   // The floating "go to" box (chrome, not view state — never shared or persisted).
   const [gotoOpen, setGotoOpen] = useState(false);
   // Whether the pinned target landed on the mosaic, read back from the engine (it
@@ -1619,6 +1621,18 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     }
   }, [state.saturation, readyTick, getViewer]);
 
+  // Composite temperature: same live-uniform pattern as saturation (identity 0).
+  const temperatureAppliedRef = useRef(false);
+  useEffect(() => {
+    if (readyTick === 0) return;
+    const v = getViewer();
+    if (v === null) return;
+    if (state.temperature !== 0 || temperatureAppliedRef.current) {
+      v.setTemperature(state.temperature);
+      temperatureAppliedRef.current = state.temperature !== 0;
+    }
+  }, [state.temperature, readyTick, getViewer]);
+
   // Seed the limits handles + histograms from the data in view, after the source
   // changes (or a reload). Deferred to the next drawn frame (autoStretch /
   // visibleHistogram need a frame's level+bounds), via `needSeedRef` + onFrame.
@@ -1628,8 +1642,8 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   const needSeedRef = useRef(true);
   useEffect(() => {
     needSeedRef.current = true;
-    // A source-identity change invalidates the simple-RGB contrast baseline.
-    rgbBaseRef.current = null;
+    // A source-identity change (incl. a band switch) invalidates the contrast baseline.
+    contrastBaseRef.current = null;
     setContrast(1);
   }, [viewSig, readyTick]);
 
@@ -1825,19 +1839,25 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
   // contrast slider then scales the limits about that baseline's midpoint; a
   // preset resets both to the fresh envelope.
   const onSharedLimit = (min: number, max: number): void => {
-    rgbBaseRef.current = { min, max };
+    contrastBaseRef.current = { min, max };
     setContrast(1);
     setSharedLimit(min, max);
+  };
+  const onBandLimit = (min: number, max: number): void => {
+    contrastBaseRef.current = { min, max };
+    setContrast(1);
+    setLimit(state.band, min, max);
   };
   const onContrast = (c: number): void => {
     setContrast(c);
     // Latch the baseline on the first move, so successive slider steps scale the
     // SAME range rather than compounding on the already-narrowed one.
-    if (rgbBaseRef.current === null) rgbBaseRef.current = shared;
-    const base = rgbBaseRef.current;
+    if (contrastBaseRef.current === null) contrastBaseRef.current = single ? (rangeOf(state.band) ?? null) : shared;
+    const base = contrastBaseRef.current;
     if (base === null) return;
     const r = applyContrast(base, c);
-    setSharedLimit(r.min, r.max);
+    if (single) setLimit(state.band, r.min, r.max);
+    else setSharedLimit(r.min, r.max);
   };
 
   // The producer's precomputed whole-image zscale cuts (DS9/IRAF) are instant,
@@ -1847,7 +1867,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     return z !== undefined ? { min: z[0], max: z[1] } : undefined;
   };
   const applyPreset = (preset: LimitPreset): void => {
-    rgbBaseRef.current = null; // the next contrast change scales the fresh range
+    contrastBaseRef.current = null; // the next contrast change scales the fresh range
     setContrast(1);
     if (preset === 'zscale') {
       if (single) {
@@ -1896,6 +1916,7 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
     };
     if (state.colormapReversed) s.cr = 1;
     if (state.saturation !== 1) s.sat = r(state.saturation, 3);
+    if (state.temperature !== 0) s.temp = r(state.temperature, 3);
     if (state.stretch === 'trilogy') {
       const p = state.trilogyParams;
       s.tp = [r(p.noiselum, 6), r(p.satpercent, 6), r(p.noisesig, 4), r(p.noisesig0, 4)];
@@ -1957,12 +1978,13 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
 
   // ---- Display panel ---------------------------------------------------------
   // ALL RGB construction lives here (the band rail stays a simple band/RGB switch):
-  //  - single: Scale chips + Limits presets/histogram + colormap dropdown.
+  //  - single: Scale chips + Limits presets/histogram + contrast + colormap dropdown.
   //  - RGB · simple: pick the three channel bands, ONE shared limit range, a
-  //    shared transfer curve, plus contrast and colour-saturation sliders.
+  //    shared transfer curve, plus contrast, saturation and temperature sliders.
   //  - RGB · trilogy: the faithful weighted composite — the per-band weight
   //    matrix (+ rainbow) and the trilogy tuning sliders, levels derived live
-  //    from the precomputed per-band stats.
+  //    from the precomputed per-band stats, plus saturation + temperature (no
+  //    contrast: the trilogy knobs already own the levels).
   const scaleModes: StretchMode[] = [...SCALE_MODES];
   // Single-band trilogy stays reachable where the band carries the stats (or a
   // producer default / shared link already selected it).
@@ -2000,6 +2022,33 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
           99.5%
         </button>
       </div>
+    </>
+  );
+
+  const contrastSlider = (
+    <SliderRow label="Contrast" value={contrast} min={0.25} max={4} step={0.05} neutral={1} onChange={onContrast} />
+  );
+  // Post-stretch composite colour (both RGB sub-modes; inert for single-band).
+  const colorSliders = (
+    <>
+      <SliderRow
+        label="Saturation"
+        value={state.saturation}
+        min={0}
+        max={2}
+        step={0.05}
+        neutral={1}
+        onChange={(v) => setState((s) => ({ ...s, saturation: v }))}
+      />
+      <SliderRow
+        label="Temperature"
+        value={state.temperature}
+        min={-1}
+        max={1}
+        step={0.02}
+        neutral={0}
+        onChange={(v) => setState((s) => ({ ...s, temperature: v }))}
+      />
     </>
   );
 
@@ -2057,11 +2106,8 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
           ) : (
             <div className="fgl-group">
               {presetRow}
-              <LimitsControl
-                histo={histos[state.band]}
-                value={limits[state.band]}
-                onChange={(min, max) => setLimit(state.band, min, max)}
-              />
+              <LimitsControl histo={histos[state.band]} value={limits[state.band]} onChange={onBandLimit} />
+              {contrastSlider}
             </div>
           )}
           <div className="fgl-group">
@@ -2095,6 +2141,10 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
             }
           />
           {trilogyControls}
+          <div className="fgl-group">
+            <span className="fgl-cap">Color</span>
+            {colorSliders}
+          </div>
         </>
       ) : (
         <>
@@ -2137,16 +2187,8 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
 
           <div className="fgl-group">
             <span className="fgl-cap">Color</span>
-            <SliderRow label="Contrast" value={contrast} min={0.25} max={4} step={0.05} neutral={1} onChange={onContrast} />
-            <SliderRow
-              label="Saturation"
-              value={state.saturation}
-              min={0}
-              max={2}
-              step={0.05}
-              neutral={1}
-              onChange={(v) => setState((s) => ({ ...s, saturation: v }))}
-            />
+            {contrastSlider}
+            {colorSliders}
           </div>
         </>
       )}
@@ -2838,7 +2880,7 @@ select.fgl-inset{cursor:pointer;}
 .fgl-num:focus{border-color:var(--accent);color:var(--text);}
 .fgl-scanning{font-size:10px;color:var(--faint);padding:6px 0;}
 
-/* ---- labelled sliders (trilogy knobs, contrast, saturation) ------------ */
+/* ---- labelled sliders (trilogy knobs, contrast, saturation, temperature) */
 .fgl-tri{display:flex;flex-direction:column;gap:6px;}
 .fgl-tri-warn{font-size:10px;line-height:1.4;color:var(--accent);background:var(--accent-soft);
   border:1px solid var(--accent-ring);border-radius:6px;padding:5px 7px;}
