@@ -57,6 +57,24 @@ visible frames 2 + (17 × tile index mod 50), idle limit 60, median time per
 eviction pass fell from 57 to 4.6 microseconds (eight batches of 2,000).
 This measures CPU bookkeeping alone.
 
+### Idle prefetch
+
+The viewer reserves space for visible tiles and their immediate parents
+before requesting the one-tile margin. The pinned fit level has its own
+allowance. When the full margin would exceed the budget, the viewer keeps
+the nearest candidates in a stable order across frames and bands. This
+prevents an idle frame from requesting tiles that the last frame just
+evicted. On a tight budget a pan may expose an edge that still needs loading.
+
+To reproduce, use a 4097 × 4097 three-band demo with its 30° roll, North-up
+enabled, a 1920 × 1080 CSS viewport at DPR 1, centre (2048, 2048) and zoom
+0.72. The default 200 slots per band cover 144 visible tiles, 36 parents
+and 20 of the 52 margin tiles. The 16 pinned tiles are separate. In one
+headless Brave run with software WebGL2, starting 3.5 seconds after the
+move, the original branch (`5ba3ece`) made 936 R32F uploads in 1.6 seconds
+across the three bands. With the limit, the viewer made zero uploads and
+scheduled no further draws during that interval. The exported PNGs matched.
+
 ## Next experiments, in priority order
 
 1. **Guard cache correctness before increasing reuse.** The disk cache uses

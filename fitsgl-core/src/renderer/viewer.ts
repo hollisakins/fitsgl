@@ -1897,7 +1897,18 @@ export class FitsViewer {
         this.camera.centerX,
         this.camera.centerY,
       );
-      const ring = ringTiles(geom, bounds, PREFETCH_MARGIN);
+      const parentLevel = level + 1;
+      const parentGeom = level < this.displayMaxLevel ? this.geoms.get(parentLevel) : undefined;
+      const parents = parentGeom === undefined ? [] : visibleTiles(parentGeom, bounds);
+
+      // Reserve visible tiles and their parents before prefetching. Otherwise
+      // each idle frame can re-request the ring tiles the last frame evicted,
+      // keeping the render loop alive. primeFloor budgets the floor separately.
+      const parentCost = parentLevel === this.displayMaxLevel ? 0 : parents.length;
+      const spare = level === this.displayMaxLevel
+        ? Infinity
+        : this.textureBudget - tiles.length - parentCost;
+      const ring = ringTiles(geom, bounds, PREFETCH_MARGIN, spare);
       const retain = new Set<string>();
       for (const t of tiles) retain.add(tileKey(level, t.tileX, t.tileY));
       for (const t of ring) retain.add(tileKey(level, t.tileX, t.tileY));
@@ -1928,12 +1939,8 @@ export class FitsViewer {
       else if (this.mode === 'multiband') this.drawMultiBandTiles(orient, geom, level, tiles);
       else this.drawSingleBandTiles(orient, geom, level, tiles);
 
-      // Prefetch ring (P5) + cancel abandoned in-flight fetches (P6a/P6b). The
-      // retention region is the visible tiles plus a one-tile margin. The ring is
-      // requested on a leading-edge throttle DURING motion (and again once idle), so
-      // a pan/zoom keeps a warm edge ahead of the viewport instead of starting cold;
-      // any in-flight fetch at this level outside the region is aborted (a tile the
-      // user scrolled away from before it loaded).
+      // Request the same budgeted margin retained above, throttled during
+      // motion and again once idle to keep the edge warm for the next pan.
       const prefetchNow =
         this.cameraIdle || this.frameNow - this.lastPrefetchAt >= PREFETCH_THROTTLE_MS;
       if (prefetchNow) this.lastPrefetchAt = this.frameNow;
@@ -1952,16 +1959,10 @@ export class FitsViewer {
       // prefetches are never cancelled while the camera stays at this level.
       // Skipped at the floor level (its tiles are already pinned, and nothing
       // coarser is ever displayed).
-      if (level < this.displayMaxLevel) {
-        const parentLevel = level + 1;
-        const parentGeom = this.geoms.get(parentLevel);
-        if (parentGeom !== undefined) {
-          for (const t of visibleTiles(parentGeom, bounds)) {
-            for (const m of this.bandManagers) {
-              if (prefetchNow) m.request(parentLevel, t.tileX, t.tileY);
-              m.acquire(parentLevel, t.tileX, t.tileY);
-            }
-          }
+      for (const t of parents) {
+        for (const m of this.bandManagers) {
+          if (prefetchNow) m.request(parentLevel, t.tileX, t.tileY);
+          m.acquire(parentLevel, t.tileX, t.tileY);
         }
       }
 

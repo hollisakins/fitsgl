@@ -202,10 +202,16 @@ export function visibleTiles(geom: LevelGeom, bounds: WorldBounds): TileCoord[] 
  * excluded) — the prefetch ring, so a pan reveals already-loading tiles instead
  * of a cold edge. Same intersection + edge-nudge math as `visibleTiles`, then the
  * tile box is grown by `margin` on each side and the visible box subtracted.
- * Returns `[]` for `margin <= 0` or when the viewport does not overlap the level.
+ * When space is tight, keep a stable subset nearest the viewport centre.
+ * Choosing by geometry keeps every band and every idle frame in agreement.
  */
-export function ringTiles(geom: LevelGeom, bounds: WorldBounds, margin: number): TileCoord[] {
-  if (margin <= 0) return [];
+export function ringTiles(
+  geom: LevelGeom,
+  bounds: WorldBounds,
+  margin: number,
+  limit = Infinity,
+): TileCoord[] {
+  if (margin <= 0 || limit <= 0) return [];
   const f = 2 ** geom.z;
   const span = TILE_SIZE * f;
   const worldW = geom.levelW * f;
@@ -234,7 +240,10 @@ export function ringTiles(geom: LevelGeom, bounds: WorldBounds, margin: number):
       tiles.push({ level: geom.z, tileX: tx, tileY: ty });
     }
   }
-  return tiles;
+  if (tiles.length <= limit) return tiles;
+  const cx = (bounds.x0 + bounds.x1) / 2;
+  const cy = (bounds.y0 + bounds.y1) / 2;
+  return centerOutOrder(tiles, geom, cx, cy).slice(0, limit);
 }
 
 /**
