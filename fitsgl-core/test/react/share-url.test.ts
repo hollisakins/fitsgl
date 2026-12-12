@@ -22,7 +22,7 @@ describe('share-url encode/decode', () => {
     expect(decodeShareHash(hash)).toEqual(sample);
   });
 
-  it('round-trips trilogy knobs and weighted-composite entries', () => {
+  it('round-trips trilogy knobs, weighted-composite entries and colour adjustments', () => {
     const s: ShareState = {
       m: 'rgb',
       s: 'trilogy',
@@ -32,6 +32,8 @@ describe('share-url encode/decode', () => {
         ['F277W', 0, 1, 0],
         ['F444W', 1, 0, 0],
       ],
+      sat: 1.4,
+      temp: -0.36,
     };
     expect(decodeShareHash(`#v=${encodeShareState(s)}`)).toEqual(s);
   });

@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
   applySaturation,
+  applyTemperature,
+  TEMPERATURE_GAIN,
   applyStretch,
   scaleValue,
   isStretchMode,
@@ -201,7 +203,7 @@ describe('TILE_FRAG shader — structure + constant injection', () => {
     // The composited (not-all-NaN) path writes RGB at the crossfade-in alpha
     // (u_opacity, == 1 once settled) — distinct from the no-data branch's full
     // alpha, so the occluding-no-data contract is preserved.
-    const composite = TILE_FRAG.indexOf('vec4(saturateRGB(vec3(rs, gs, bs)), u_opacity)');
+    const composite = TILE_FRAG.indexOf('vec4(colorAdjust(vec3(rs, gs, bs)), u_opacity)');
     expect(composite).toBeGreaterThan(bgOut);
     // Single-band no-data takes the same opaque-background path (a second u_bg out).
     expect(TILE_FRAG.indexOf('vec4(u_bg, 1.0)', composite)).toBeGreaterThan(composite);
@@ -510,6 +512,42 @@ describe('applySaturation — composite color saturation (CPU reference of satur
     // weighted paths, never in the single-band path.
     expect(TILE_FRAG).toContain('float lum = (c.r + c.g + c.b) / 3.0;');
     expect(TILE_FRAG).toContain('mix(vec3(lum), c, u_saturation)');
-    expect(TILE_FRAG.match(/saturateRGB\(/g)?.length).toBe(4); // 1 def + 3 call sites
+    // 1 def + the one colorAdjust pipeline call; colorAdjust has 3 composite call sites.
+    expect(TILE_FRAG.match(/saturateRGB\(/g)?.length).toBe(2);
+    expect(TILE_FRAG.match(/colorAdjust\(/g)?.length).toBe(4); // 1 def + 3 call sites
+  });
+});
+
+describe('applyTemperature — composite white balance (CPU reference of temperatureRGB)', () => {
+  it('is the exact identity at 0', () => {
+    const px: [number, number, number] = [0.8, 0.5, 0.2];
+    expect(applyTemperature(px, 0)).toEqual(px);
+  });
+
+  it('warms (R up, B down) for positive and cools for negative, G fixed', () => {
+    const [wr, wg, wb] = applyTemperature([0.5, 0.5, 0.5], 1);
+    expect(wr).toBeCloseTo(0.5 * (1 + TEMPERATURE_GAIN), 12);
+    expect(wg).toBe(0.5);
+    expect(wb).toBeCloseTo(0.5 * (1 - TEMPERATURE_GAIN), 12);
+    const [cr, , cb] = applyTemperature([0.5, 0.5, 0.5], -1);
+    expect(cr).toBeCloseTo(0.5 * (1 - TEMPERATURE_GAIN), 12);
+    expect(cb).toBeCloseTo(0.5 * (1 + TEMPERATURE_GAIN), 12);
+  });
+
+  it('preserves the channel mean of a neutral gray (unclamped)', () => {
+    const [r, g, b] = applyTemperature([0.4, 0.4, 0.4], 0.7);
+    expect((r + g + b) / 3).toBeCloseTo(0.4, 12);
+  });
+
+  it('clamps to [0,1]', () => {
+    const [r, , b] = applyTemperature([0.95, 0.5, 0.95], 1);
+    expect(r).toBe(1);
+    expect(b).toBeCloseTo(0.95 * (1 - TEMPERATURE_GAIN), 12);
+  });
+
+  it('the GLSL temperatureRGB transcribes this reference (no drift)', () => {
+    expect(TILE_FRAG).toContain('float d = TEMPERATURE_GAIN * u_temperature;');
+    expect(TILE_FRAG).toContain('c * vec3(1.0 + d, 1.0, 1.0 - d)');
+    expect(TILE_FRAG).toContain('return temperatureRGB(saturateRGB(c));');
   });
 });

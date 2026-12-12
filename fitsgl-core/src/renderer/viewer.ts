@@ -507,6 +507,7 @@ export class FitsViewer {
   private readonly uTrilogyK: WebGLUniformLocation | null;
   private readonly uTrilogyLsat: WebGLUniformLocation | null;
   private readonly uSaturation: WebGLUniformLocation | null;
+  private readonly uTemperature: WebGLUniformLocation | null;
   private readonly uBg: WebGLUniformLocation | null;
   // Weighted multi-band trilogy (u_mode == 2) uniform-array bases.
   private readonly uBand: WebGLUniformLocation | null;
@@ -530,6 +531,8 @@ export class FitsViewer {
   private trilogyK = DEFAULT_TRILOGY_K;
   /** Composite color saturation (1 = identity); applied post-stretch in RGB/weighted modes. */
   private saturation = 1;
+  /** Composite white balance (0 = identity, >0 warm, <0 cool); RGB/weighted modes only. */
+  private temperature = 0;
   /** Trilogy RGB: bias-subtracted luminance that maps to output 1. */
   private trilogyLsat = 1;
   /** Single-band colormap LUT (texture unit 1), or null for grayscale. */
@@ -693,6 +696,7 @@ export class FitsViewer {
     this.uTrilogyK = gl.getUniformLocation(this.program, 'u_trilogyK');
     this.uTrilogyLsat = gl.getUniformLocation(this.program, 'u_trilogyLsat');
     this.uSaturation = gl.getUniformLocation(this.program, 'u_saturation');
+    this.uTemperature = gl.getUniformLocation(this.program, 'u_temperature');
     this.uBg = gl.getUniformLocation(this.program, 'u_bg');
     this.uBand = gl.getUniformLocation(this.program, 'u_band');
     this.uWeight = gl.getUniformLocation(this.program, 'u_weight');
@@ -946,6 +950,25 @@ export class FitsViewer {
   /** The current composite color saturation (see `setSaturation`). */
   get colorSaturation(): number {
     return this.saturation;
+  }
+
+  /**
+   * Composite color temperature (white balance), applied post-stretch after
+   * saturation (RGB + weighted modes; the single-band path ignores it). `0` is
+   * the exact identity, positive warms (R up, B down), negative cools. Clamped
+   * to [-1, 1]; non-finite input resets to 0. Mirrors `applyTemperature` in
+   * `stretch.ts` (the shader transcribes that reference).
+   */
+  setTemperature(temperature: number): void {
+    this.temperature = Number.isFinite(temperature)
+      ? Math.min(1, Math.max(-1, temperature))
+      : 0;
+    this.requestRender();
+  }
+
+  /** The current composite color temperature (see `setTemperature`). */
+  get colorTemperature(): number {
+    return this.temperature;
   }
 
   /**
@@ -1832,6 +1855,7 @@ export class FitsViewer {
     gl.uniform1f(this.uTrilogyLsat, this.trilogyLsat);
     // Composite color saturation (identity at 1; single-band path ignores it).
     gl.uniform1f(this.uSaturation, this.saturation);
+    gl.uniform1f(this.uTemperature, this.temperature);
     // No-data colour: NaN pixels emit this so they occlude the fallback beneath.
     gl.uniform3f(this.uBg, BG_COLOR[0], BG_COLOR[1], BG_COLOR[2]);
 

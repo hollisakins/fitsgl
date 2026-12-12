@@ -518,10 +518,11 @@ describe('sharedRange / applyContrast (simple-RGB shared limits)', () => {
 });
 
 describe('defaultExplorerState — display extras', () => {
-  it('starts with a forward colormap and neutral saturation', () => {
+  it('starts with a forward colormap and neutral saturation + temperature', () => {
     const s = defaultExplorerState(BANDS);
     expect(s.colormapReversed).toBe(false);
     expect(s.saturation).toBe(1);
+    expect(s.temperature).toBe(0);
   });
 });
 

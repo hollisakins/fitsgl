@@ -33,6 +33,8 @@ export interface ShareState {
   cr?: 0 | 1;
   /** Composite colour saturation (omitted = 1, the identity). */
   sat?: number;
+  /** Composite colour temperature (omitted = 0, the identity). */
+  temp?: number;
   /** North-up: 1 on, 0 off. */
   n?: 0 | 1;
   /** Coordinate grid (graticule): 1 on, 0 off. */
