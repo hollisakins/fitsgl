@@ -487,6 +487,7 @@ export function selectEvictions(
     if (frame - e.lastVisibleFrame > maxIdle) evict.add(e.key);
   }
   let count = entries.length - evict.size; // resident after idle eviction
+  if (count <= budget) return [...evict];
   const candidates = entries
     .filter((e) => !evict.has(e.key) && e.lastVisibleFrame !== frame)
     .sort((a, b) => a.lastVisibleFrame - b.lastVisibleFrame); // oldest first
@@ -531,9 +532,9 @@ export class TileManager {
    * In-flight FETCH-phase requests (not yet decoded): their abort controller +
    * level, so `cancelExcept` can abort tiles that scrolled out of the retention
    * region before loading. A tile leaves this map once decoded (it moves to
-   * `pendingUploads`) — decoded work can't be unspent, so it isn't cancellable.
+   * `pendingUploads`). An aborted fetch still owns its key until it settles.
    */
-  private readonly fetches = new Map<string, { controller: AbortController; level: number }>();
+  private readonly fetches = new Map<string, { controller: AbortController; level: number; redraw: boolean }>();
   /**
    * Decoded tiles awaiting GPU upload. The upload (texImage2D) is deferred out of
    * the fetch/decode callback into `flushUploads`, which the viewer calls with a
@@ -542,6 +543,7 @@ export class TileManager {
    * at once. A queued tile stays in `inflight` so it is not re-requested.
    */
   private readonly pendingUploads: Array<{
+    level: number;
     key: string;
     data: Float32Array;
     width: number;
@@ -652,7 +654,14 @@ export class TileManager {
   /** Kick off loading a tile if not already resident or in flight. */
   request(level: number, tileX: number, tileY: number): void {
     const key = tileKey(level, tileX, tileY);
-    if (this.textures.has(key) || this.inflight.has(key)) return;
+    if (this.destroyed || this.textures.has(key)) return;
+    if (this.inflight.has(key)) {
+      // Pan back before abort settles: the pyramid still dedupes against the
+      // doomed promise. Schedule a fresh selection once it releases the key.
+      const pending = this.fetches.get(key);
+      if (pending?.controller.signal.aborted) pending.redraw = true;
+      return;
+    }
     const geom = this.geoms.get(level);
     if (geom === undefined) return;
     // No supertile covers this tile — a gap in a band that only partly covers its
@@ -662,7 +671,8 @@ export class TileManager {
     if (!this.pyramid.hasTile(level, tileX, tileY)) return;
     this.inflight.add(key);
     const controller = new AbortController();
-    this.fetches.set(key, { controller, level });
+    const pending = { controller, level, redraw: false };
+    this.fetches.set(key, pending);
     this.pyramid
       .getTile(level, tileX, tileY, controller.signal)
       .then((data) => {
@@ -671,6 +681,7 @@ export class TileManager {
         // upload a tile the user has panned away from.
         if (this.destroyed || controller.signal.aborted) {
           this.inflight.delete(key);
+          if (!this.destroyed && pending.redraw) this.onTileLoaded();
           return;
         }
         const { width, height } = tilePixelDims(geom, tileX, tileY);
@@ -687,14 +698,16 @@ export class TileManager {
         }
         // Defer the GPU upload to flushUploads (frame-budgeted). The key stays in
         // `inflight` until uploaded so it is not re-requested while it waits.
-        this.pendingUploads.push({ key, data, width, height });
+        this.pendingUploads.push({ level, key, data, width, height });
         this.onTileLoaded();
       })
       .catch((err: unknown) => {
         this.fetches.delete(key);
         this.inflight.delete(key);
         // A cancelled fetch (pan-away) is expected, not a failure — stay quiet.
-        if (this.destroyed || isAbortError(err)) return;
+        if (this.destroyed) return;
+        if (pending.redraw) this.onTileLoaded();
+        if (controller.signal.aborted || isAbortError(err)) return;
         console.warn(`TileManager: failed to load tile ${key}:`, err);
       });
   }
@@ -715,17 +728,22 @@ export class TileManager {
    *    caller lists the levels still wanted; fetches there are kept unfiltered
    *    (their retention isn't tracked per-key).
    *
-   * Decoded tiles are untouched (decode can't be unspent); aborted requests
-   * clean themselves up in their `.catch`.
+   * Drop stale queued uploads too. Decoded pixels can still be reused from
+   * the RAM cache. Aborted fetches retain ownership until their handlers run.
    */
   cancelExcept(level: number, retain: Set<string>, keepLevels: readonly number[]): void {
+    const wanted = (key: string, z: number) =>
+      z === level ? retain.has(key) : keepLevels.includes(z);
     for (const [key, f] of this.fetches) {
-      if (f.level === level) {
-        if (!retain.has(key)) f.controller.abort();
-      } else if (!keepLevels.includes(f.level)) {
-        f.controller.abort();
-      }
+      if (!wanted(key, f.level)) f.controller.abort();
     }
+    // Compact in place, preserving queue order and releasing discarded buffers.
+    let kept = 0;
+    for (const u of this.pendingUploads) {
+      if (wanted(u.key, u.level)) this.pendingUploads[kept++] = u;
+      else this.inflight.delete(u.key);
+    }
+    this.pendingUploads.length = kept;
   }
 
   /**
@@ -755,6 +773,17 @@ export class TileManager {
   /** Evict textures no longer needed, per `selectEvictions`. */
   evict(maxIdle: number): void {
     if (this.textures.size === 0) return;
+    // Under budget only idle expiry applies. Avoid allocating and sorting
+    // per-texture records for each band on every frame.
+    if (this.textures.size <= this.budget) {
+      for (const [key, t] of this.textures) {
+        if (this.frame - t.lastVisibleFrame > maxIdle) {
+          this.gl.deleteTexture(t.texture);
+          this.textures.delete(key);
+        }
+      }
+      return;
+    }
     const entries: EvictionEntry[] = [];
     for (const [key, t] of this.textures) {
       entries.push({ key, lastVisibleFrame: t.lastVisibleFrame });

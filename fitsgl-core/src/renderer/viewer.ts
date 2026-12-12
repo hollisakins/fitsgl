@@ -1836,13 +1836,7 @@ export class FitsViewer {
     // (a desync would let a band evict tiles its siblings still need to composite).
     for (const m of this.bandManagers) m.frame = this.frameCounter;
 
-    // Drain a bounded number of pending GPU uploads per band before drawing, so a
-    // burst of decoded tiles can't stall the frame; uploaded tiles draw this frame.
-    // The upload timestamp stamps each tile's crossfade-in start.
     let queuedUploads = 0;
-    for (const m of this.bandManagers) {
-      queuedUploads += m.flushUploads(MAX_UPLOADS_PER_FRAME, this.frameNow);
-    }
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1903,6 +1897,32 @@ export class FitsViewer {
         this.camera.centerX,
         this.camera.centerY,
       );
+      const ring = ringTiles(geom, bounds, PREFETCH_MARGIN);
+      const retain = new Set<string>();
+      for (const t of tiles) retain.add(tileKey(level, t.tileX, t.tileY));
+      for (const t of ring) retain.add(tileKey(level, t.tileX, t.tileY));
+      // The displayed level gets per-key filtering even when it is the
+      // pinned floor. Preserve its entire grid or the idle retry below
+      // would repeatedly request offscreen tiles that we just discarded.
+      if (level === this.displayMaxLevel) {
+        for (const t of this.floorTiles) retain.add(tileKey(level, t.tileX, t.tileY));
+      }
+      // Levels whose in-flight fetches this frame still wants: the displayed
+      // level (filtered per-key by `retain`), its parent (the Option A prefetch
+      // below), the child just left on a one-step zoom-out (its landing tiles
+      // still draw as the finer-fallback overlay, and keeping it absorbs level
+      // flapping at a zoom threshold), and the pinned floor. Fetches at ANY
+      // other level are leftovers from levels a fast multi-level zoom crossed —
+      // aborted here (P6b) so they stop competing with the target level for
+      // bandwidth and decode-pool slots.
+      const keepLevels = [Math.max(0, level - 1), level, level + 1, this.displayMaxLevel];
+      for (const m of this.bandManagers) m.cancelExcept(level, retain, keepLevels);
+
+      // Filter before spending this frame's GPU budget on decoded tiles.
+      for (const m of this.bandManagers) {
+        queuedUploads += m.flushUploads(MAX_UPLOADS_PER_FRAME, this.frameNow);
+      }
+
       visibleTileCount = tiles.length;
       if (this.mode === 'rgb') this.drawRgbTiles(orient, geom, level, tiles);
       else if (this.mode === 'multiband') this.drawMultiBandTiles(orient, geom, level, tiles);
@@ -1917,26 +1937,11 @@ export class FitsViewer {
       const prefetchNow =
         this.cameraIdle || this.frameNow - this.lastPrefetchAt >= PREFETCH_THROTTLE_MS;
       if (prefetchNow) this.lastPrefetchAt = this.frameNow;
-      const ring = ringTiles(geom, bounds, PREFETCH_MARGIN);
-      const retain = new Set<string>();
-      for (const t of tiles) retain.add(tileKey(level, t.tileX, t.tileY));
-      for (const t of ring) retain.add(tileKey(level, t.tileX, t.tileY));
       if (prefetchNow) {
         for (const t of ring) {
           for (const m of this.bandManagers) m.request(level, t.tileX, t.tileY);
         }
       }
-      // Levels whose in-flight fetches this frame still wants: the displayed
-      // level (filtered per-key by `retain`), its parent (the Option A prefetch
-      // below), the child just left on a one-step zoom-out (its landing tiles
-      // still draw as the finer-fallback overlay, and keeping it absorbs level
-      // flapping at a zoom threshold), and the pinned floor. Fetches at ANY
-      // other level are leftovers from levels a fast multi-level zoom crossed —
-      // aborted here (P6b) so they stop competing with the target level for
-      // bandwidth and decode-pool slots.
-      const keepLevels = [Math.max(0, level - 1), level, level + 1, this.displayMaxLevel];
-      for (const m of this.bandManagers) m.cancelExcept(level, retain, keepLevels);
-
       // Option A: keep the next-coarser PARENT level warm so a zoom-out lands on
       // already-resident tiles — and so any still-missing target tile falls back
       // on a one-step-coarser ancestor — instead of jumping straight to the pinned
