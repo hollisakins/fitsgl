@@ -12,8 +12,8 @@ Every level starts by converting native samples to host float32. For single
 mosaics, do that once while writing the temporary NumPy file in roughly 8 MiB
 strips (at least one row). Worker reads remain read-only. This removes the
 full native conversion allocation at z0 for big-endian FITS and saves four
-scratch bytes per float64 pixel. Placed mosaics use their existing assembly
-path. The savings apply to scratch space, not the published pyramid.
+scratch bytes per float64 pixel. The published pyramid keeps its existing
+format.
 
 Measured on Linux with two worker processes, verification on, four tiles per
 supertile axis. The table shows median maximum child RSS over three runs per
@@ -37,6 +37,40 @@ Across both inputs, all 31,483,910 decoded samples matched byte for byte.
 Manifests and header sidecars matched. The only differing file bytes were
 gzip modification times in fallback tiles. Regression tests additionally
 cover both byte orders, signed zero, infinities, subnormals and odd edges.
+
+### Sparse pre-tiled bands and shared grids
+
+The builder packs the source cells sequentially in a single float32 file.
+Scratch scales with the sum of input areas, including overlaps. Previously
+the native mosaic and nearest-center distances each occupied a full float32
+grid. For 262 cells of 5,000 × 5,000 pixels on a 211,400 × 182,600 grid,
+the scratch payload falls from 308.8 GB to 26.2 GB. With 500 such cells it
+is 50 GB. A stack of heavily overlapping images can cost more than the old
+layout if their combined area exceeds twice the grid area.
+
+Workers skip empty supertiles and fill one output supertile at a time from
+factor-aligned windows of native pixels. They compare centers only where
+cells overlap, including diagonal neighbors. The first input wins exact
+ties, even when that sample is NaN. Each level rereads the staged pixels
+and resolves seams before averaging. Use node-local scratch to keep those
+reads off the network. Compression, verification and display statistics
+still access the output files.
+
+Compared with `c52dcde` on macOS using synthetic 250 × 250 cells stepped
+by 240 pixels on a 10,570 × 9,130 grid, three workers, four render tiles per
+supertile axis and verification enabled. Both builds produced identical
+manifests and header sidecars. Every decoded float32 bit pattern matched
+across seven levels.
+
+| Cells | Former scratch | Packed scratch | Decoded samples compared |
+| ---: | ---: | ---: | ---: |
+| 262 | 772 MB | 65.5 MB | 126,935,694 |
+| 500 | 772 MB | 125 MB | 128,660,110 |
+
+A separate CLI smoke test used four 5,000 × 5,000 cells at offsets (0, 0),
+(4,800, 0), (4,800, 4,800) and (206,400, 177,600). It built all 11 levels
+with 400 MB of staged pixels. These local runs do not measure cluster I/O
+or predict wall time for a complete field.
 
 ## Renderer
 
@@ -83,7 +117,7 @@ scheduled no further draws during that interval. The exported PNGs matched.
    tile URLs and disk keys. Publish revisioned files before switching the root
    pointer. Test two open tabs, delayed old requests and a same-WCS pixel
    replacement. Private staging does not serialize concurrent publishers.
-2. **Bound coarse-level memory.** Stream full-width, factor-aligned row strips
+2. **Bound coarse-level memory for single, unpadded mosaics.** Stream factor-aligned row strips
    into one supertile row at a time. Keep native reduction order, trimming and
    origin offsets. Never average previously quantized levels. Measure peak
    memory on wide sparse mosaics and require bitwise comparisons at seams,

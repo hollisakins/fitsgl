@@ -116,17 +116,24 @@ fitsgl build -o build/ --overwrite
 fitsgl build --site-only          # just refresh index.html + assets/
 ```
 
-**Scratch space on networked filesystems.** While building a band, the full-size
-native mosaic is staged to a `.npy` that every level worker memory-maps; on a
-networked output volume (NFS/Lustre) those strided `mmap` reads are the build's
-dominant I/O cost. Set `FITSGL_SCRATCH` (or rely on `TMPDIR`) to a node-local
-disk and the builder stages that transient there instead — provided it has room.
-It first checks free space (the native array needs ~`4·H·W` bytes, doubled for
-pre-tiled input) and silently falls back to the output volume if scratch is
-unset, too small, or on the same filesystem, so a too-small or RAM-backed
-`/tmp` can never make a build fail. The staged file is removed when the build
-finishes. On HPC schedulers point it at the job's local scratch, e.g.
-`FITSGL_SCRATCH=$TMPDIR fitsgl build` (Slurm) or your node's NVMe mount.
+**Scratch space on networked filesystems.** Point `FITSGL_SCRATCH` at node-local
+disk so that level workers can reread the staged pixels locally. For example,
+on a node with local disk mounted at `/tmp`, run
+`FITSGL_SCRATCH=/tmp fitsgl build --processes 3`. Check the log for
+`staging native array in scratch` and the selected path.
+
+The builder stages one band at a time. Allow four bytes per input pixel,
+counting overlaps once per input file. Gaps and shared-grid padding take no
+scratch space. For 262 cells of 5,000 × 5,000 pixels, the temporary file is
+26.2 GB plus a small NumPy header. The builder checks for 10% headroom
+(about 29 GB free in this example). Output files need separate space.
+
+The builder picks the first existing directory in `FITSGL_SCRATCH`, then
+`TMPDIR`. If neither exists, the chosen directory has insufficient space,
+or it cannot create a private directory there, it stages under the output
+directory. Temporary files are removed on completion or handled failure.
+If local scratch is RAM-backed, budget for the staged data alongside the
+workers. Lower `--processes` to reduce concurrent memory and read demand.
 
 ### `fitsgl demo`
 

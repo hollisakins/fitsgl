@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing import Pool
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 import numpy as np
 from astropy.io import fits
@@ -36,7 +36,7 @@ from astropy.wcs.utils import proj_plane_pixel_scales
 from .manifest import LevelInfo, Manifest, SupertileInfo, write_header, write_manifest
 
 if TYPE_CHECKING:
-    from .placed_tiles import GridFrame
+    from .placed_tiles import GridFrame, PlacedTile
 
 #: fpack-internal tile size; the unit of HTTP byte ranges the browser requests.
 FPACK_TILE_SIZE = 256
@@ -73,14 +73,12 @@ DITHER_SEED_CHECKSUM = -1
 NATIVE_NPY_NAME = "_native.npy"
 
 #: Require this much more free space than the array needs before staging it in
-#: scratch -- leaves headroom for the ``.npy`` header and filesystem slack, and
-#: (the real reason) keeps a RAM-backed tmpfs off its hard edge, where a ``w+``
-#: memmap page-fault would SIGBUS rather than raise.
+#: scratch to leave room for the ``.npy`` header and filesystem slack.
 _SCRATCH_HEADROOM = 1.1
 
 
 def _scratch_dir() -> Path | None:
-    """Opt-in node-local scratch for the transient native/bestdist memmaps.
+    """Opt-in node-local scratch for the transient native pixels.
 
     Honours ``$FITSGL_SCRATCH`` first, then ``$TMPDIR``. Returns ``None`` when
     neither names an existing directory, which keeps the original behaviour of
@@ -96,19 +94,13 @@ def _scratch_dir() -> Path | None:
 def _choose_npy_dir(
     output_dir: Path, est_bytes: int, report: Callable[[str], None]
 ) -> Path:
-    """Pick where the transient native array (and, when pre-tiling, bestdist) live.
+    """Pick where the transient native pixels live.
 
     Prefer node-local scratch (``$FITSGL_SCRATCH``/``$TMPDIR``) when it has
     comfortably more free space than the array needs. On a networked output volume
     the level workers' strided, read-only ``mmap`` of this file is the build's
     dominant I/O cost, and it is far cheaper from local disk; the file is unlinked
     at the end, so nothing extra is ever copied to the slow output volume.
-
-    The free-space check is also what makes scratch *safe* on a RAM-backed tmpfs --
-    if the pages provably fit, the ``w+`` memmap cannot SIGBUS -- which is why the
-    builder historically pinned these arrays to the output volume. When scratch is
-    unset, resolves to the output volume, or is too small, fall back to the output
-    dir, so this never turns a build that used to pass into one that fails.
 
     Returns a freshly-created, unique scratch subdirectory (so concurrent builds
     sharing one ``$TMPDIR`` never collide on the fixed ``_native.npy`` name); the
@@ -172,21 +164,46 @@ def n_levels(shape: tuple[int, int], tile_size: int = FPACK_TILE_SIZE) -> int:
 _DOWNSAMPLE_STRIP_PIXELS = 64_000_000
 
 
-def _stage_native(path: Path, data: np.ndarray) -> None:
-    """Do the existing pre-reduction float32 cast once for all level workers.
+def _write_native_rows(stream: BinaryIO, data: np.ndarray) -> None:
+    """Cast to host float32 in ~8 MiB strips, including for big-endian FITS."""
+    rows = max(1, (8 << 20) // (max(1, data.shape[1]) * np.dtype(np.float32).itemsize))
+    for start in range(0, data.shape[0], rows):
+        np.ascontiguousarray(data[start:start + rows], dtype=np.float32).tofile(stream)
 
-    FITS arrays are usually big-endian. Stream C-order rows so byte swapping
-    or narrowing never needs a second whole mosaic, even for float64 input.
-    Use regular writes so disk exhaustion raises an exception instead of SIGBUS.
-    """
-    dtype = np.dtype(np.float32)
-    rows = max(1, (8 << 20) // (max(1, data.shape[1]) * dtype.itemsize))
+
+def _stage_native(path: Path, data: np.ndarray) -> None:
+    """Cast once for all workers. Regular writes raise on disk exhaustion."""
     with path.open("wb") as stream:
         np.lib.format.write_array_header_2_0(stream, {
-            "descr": dtype.str, "fortran_order": False, "shape": data.shape,
+            "descr": np.dtype(np.float32).str, "fortran_order": False, "shape": data.shape,
         })
-        for start in range(0, data.shape[0], rows):
-            np.ascontiguousarray(data[start:start + rows], dtype=dtype).tofile(stream)
+        _write_native_rows(stream, data)
+
+
+def _stage_tiles(
+    path: Path,
+    inputs: list[Path],
+    placements: tuple[PlacedTile, ...],
+    count: int,
+    report: Callable[[str], None],
+) -> None:
+    """Write the input cells sequentially, without padding to the shared grid."""
+    with path.open("wb") as stream:
+        np.lib.format.write_array_header_2_0(stream, {
+            "descr": np.dtype(np.float32).str, "fortran_order": False, "shape": (count,),
+        })
+        for i, (p, tile) in enumerate(zip(inputs, placements, strict=True), 1):
+            # Each cell is consumed in order exactly once. Buffered reads avoid
+            # mmap faults on network storage. Keep Astropy's default mapping
+            # for large inputs so a single file can't exhaust memory.
+            memmap = False if math.prod(tile.shape) <= 32_000_000 else None
+            data, _ = _read_input(p, memmap=memmap)
+            if data.shape != tile.shape:
+                raise StopAndAsk(f"{p}: data shape {data.shape} != header {tile.shape}")
+            _write_native_rows(stream, data)
+            del data
+            if i % 25 == 0 or i == len(inputs):
+                report(f"staged {i}/{len(inputs)} input tiles")
 
 
 def _downsample(data: np.ndarray, factor: int) -> np.ndarray:
@@ -440,13 +457,13 @@ def _has_distortion(header: fits.Header, wcs: WCS) -> bool:
     return False
 
 
-def _read_input(input_path: Path) -> tuple[np.ndarray, fits.Header]:
+def _read_input(input_path: Path, *, memmap: bool | None = None) -> tuple[np.ndarray, fits.Header]:
     """Read and validate the input mosaic, returning (data, header).
 
     Raises StopAndAsk for the ambiguous cases the spec defers to a human:
     multiple image HDUs, non-2D data, or SIP/TPV distortion.
     """
-    with fits.open(input_path) as hdul:
+    with fits.open(input_path, memmap=memmap) as hdul:
         image_hdus = [
             i
             for i, hdu in enumerate(hdul)
@@ -503,6 +520,8 @@ class _LevelTask:
     size_budget: int  # hard per-file ceiling in bytes (EDGE_CACHE_LIMIT_BYTES)
     native_npy: str  # path to a .npy of the native array; workers mmap it (shared)
     header: fits.Header
+    native_shape: tuple[int, int]
+    placements: tuple[PlacedTile, ...]
     verify: bool = True
 
 
@@ -595,12 +614,15 @@ def _build_level(task: _LevelTask) -> dict:
         warnings.simplefilter("ignore")
         native_wcs = WCS(task.header)
 
-    level = _downsample(native, task.factor)
+    if task.placements:
+        from .placed_tiles import placed_supertile
+    else:
+        level = _downsample(native, task.factor)
     level_wcs = _scale_wcs(native_wcs, task.factor)
     level_header = level_wcs.to_header(relax=True)
 
     ts = task.tile_size
-    h, w = int(level.shape[0]), int(level.shape[1])
+    h, w = (n // task.factor for n in task.native_shape)
     n_ty, n_tx = _tile_count((h, w), ts)
     blocks = _supertile_blocks(n_tx, n_ty, task.supertile_blocks)
     single = len(blocks) == 1
@@ -610,9 +632,12 @@ def _build_level(task: _LevelTask) -> dict:
     for (tx0, ty0, snx, sny) in blocks:
         x0, y0 = tx0 * ts, ty0 * ts
         x1, y1 = min((tx0 + snx) * ts, w), min((ty0 + sny) * ts, h)
-        # ascontiguousarray is a no-op for the full-grid (single) case — so an
-        # un-chunked level stays byte-identical to the old one-file-per-level output.
-        sub = np.ascontiguousarray(level[y0:y1, x0:x1])
+        if task.placements:
+            sub = placed_supertile(native, task.placements, task.factor, w, x0, y0, x1, y1)
+            if sub is None:
+                continue
+        else:
+            sub = np.ascontiguousarray(level[y0:y1, x0:x1])
 
         # An all-NaN supertile carries no data (a band covering only a subset of its
         # co-gridded group's footprint, or a survey's irregular corner). Drop it: it
@@ -621,6 +646,7 @@ def _build_level(task: _LevelTask) -> dict:
         # supertile does cover the region (with NaN), which the shader renders as
         # background. `fpack_tile_count` stays the FULL grid, so tile math is unchanged.
         if bool(np.all(np.isnan(sub))):
+            del sub
             continue
 
         if single:
@@ -636,6 +662,7 @@ def _build_level(task: _LevelTask) -> dict:
 
         out_path = os.path.join(task.out_dir, filename)
         zcmptype = _write_supertile(sub, sub_header, out_path, task)
+        del sub
 
         size = os.path.getsize(out_path)
         if size > task.size_budget:
@@ -695,7 +722,7 @@ def build_pyramid(
         Path to the source FITS mosaic, OR a list of pre-tiled FITS that share one
         pixel grid (same CTYPE/CRVAL/scale, integer-offset CRPIX). Multiple tiles are
         placed onto one virtual native grid (no resampling) before tiling; see
-        ``placed_tiles.assemble_placed_tiles``.
+        ``placed_tiles.plan_placed_tiles``.
     output_dir
         Output directory. Defaults to ``<stem>_pyramid/`` beside the (first) input.
     stem
@@ -754,39 +781,37 @@ def build_pyramid(
     # method, pickling the full mosaic per level is O(levels × mosaic) of IPC +
     # peak memory and is what makes a large build thrash; the page-cache-backed
     # mmap shares ONE copy. Freed from the parent here, then unlinked when done.
+    placements: tuple[PlacedTile, ...] = ()
     if len(input_paths) == 1 and grid_frame is None:
         report(f"reading {input_paths[0].name} …")
         data, header = _read_input(input_paths[0])
         native_h, native_w = int(data.shape[0]), int(data.shape[1])
-        staged_bytes = data.size * np.dtype(np.float32).itemsize
-        stage_dir = _choose_npy_dir(output_dir, staged_bytes, report)
-        if stage_dir == output_dir:
-            # Keep partial writes private even when scratch is unavailable.
-            stage_dir = Path(tempfile.mkdtemp(prefix="fitsgl-native-", dir=output_dir))
-        native_npy = stage_dir / NATIVE_NPY_NAME
-        try:
-            _stage_native(native_npy, data)
-        except BaseException:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            raise
-        del data
+        count = data.size
         source_file = input_paths[0].name
     else:
-        # Pre-tiled input (or a single input padded onto a shared grid frame): place
-        # the tiles onto one virtual native grid first, then tile it exactly like a
-        # single mosaic. (Lazy import breaks the import cycle.)
-        from .placed_tiles import assemble_placed_tiles
+        from .placed_tiles import plan_placed_tiles
 
-        header, (native_h, native_w), native_npy = assemble_placed_tiles(
-            input_paths, output_dir, frame=grid_frame, on_progress=report
+        header, (native_h, native_w), placements = plan_placed_tiles(
+            input_paths, frame=grid_frame, on_progress=report
         )
+        count = sum(math.prod(t.shape) for t in placements)
         n = len(input_paths)
         source_file = f"{stem} ({n} tile{'s' if n != 1 else ''})"
-    report(f"read {native_h}×{native_w} mosaic")
+        report(f"staging {n} tiles ({count * 4 / 1e9:.2f} GB) for {native_h}×{native_w} grid")
 
-    N = n_levels((native_h, native_w), tile_size)
-
+    stage_dir = _choose_npy_dir(output_dir, count * np.dtype(np.float32).itemsize, report)
+    if stage_dir == output_dir:
+        # Keep partial writes private even when scratch is unavailable.
+        stage_dir = Path(tempfile.mkdtemp(prefix="fitsgl-native-", dir=output_dir))
+    native_npy = stage_dir / NATIVE_NPY_NAME
     try:
+        if placements:
+            _stage_tiles(native_npy, input_paths, placements, count, report)
+        else:
+            _stage_native(native_npy, data)
+            del data
+        report(f"read {native_h}×{native_w} mosaic")
+        N = n_levels((native_h, native_w), tile_size)
         tasks = [
             _LevelTask(
                 z=z,
@@ -798,6 +823,8 @@ def build_pyramid(
                 supertile_blocks=supertile_blocks,
                 size_budget=size_budget_bytes,
                 native_npy=str(native_npy),
+                native_shape=(native_h, native_w),
+                placements=placements,
                 header=header,
                 verify=verify,
             )
@@ -841,10 +868,5 @@ def build_pyramid(
         # Sits next to manifest.json so the client derives its URL by filename swap.
         write_header(output_dir / "header.json", header, source_file)
     finally:
-        # Drop the transient native array. When it was staged in a private scratch
-        # subdir (not the output dir), remove the whole subdir so nothing leaks.
-        if native_npy.parent != output_dir:
-            shutil.rmtree(native_npy.parent, ignore_errors=True)
-        else:
-            native_npy.unlink(missing_ok=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
     return manifest
