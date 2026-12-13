@@ -172,6 +172,23 @@ def n_levels(shape: tuple[int, int], tile_size: int = FPACK_TILE_SIZE) -> int:
 _DOWNSAMPLE_STRIP_PIXELS = 64_000_000
 
 
+def _stage_native(path: Path, data: np.ndarray) -> None:
+    """Do the existing pre-reduction float32 cast once for all level workers.
+
+    FITS arrays are usually big-endian. Stream C-order rows so byte swapping
+    or narrowing never needs a second whole mosaic, even for float64 input.
+    Use regular writes so disk exhaustion raises an exception instead of SIGBUS.
+    """
+    dtype = np.dtype(np.float32)
+    rows = max(1, (8 << 20) // (max(1, data.shape[1]) * dtype.itemsize))
+    with path.open("wb") as stream:
+        np.lib.format.write_array_header_2_0(stream, {
+            "descr": dtype.str, "fortran_order": False, "shape": data.shape,
+        })
+        for start in range(0, data.shape[0], rows):
+            np.ascontiguousarray(data[start:start + rows], dtype=dtype).tofile(stream)
+
+
 def _downsample(data: np.ndarray, factor: int) -> np.ndarray:
     """Block-average by an integer factor, ignoring NaNs.
 
@@ -184,7 +201,7 @@ def _downsample(data: np.ndarray, factor: int) -> np.ndarray:
     whole array at once. The expected all-NaN-block RuntimeWarning is suppressed.
     """
     if factor == 1:
-        # No copy: pass the (copy-on-write memmap) native array straight through.
+        # No copy: pass the (read-only memmap) native array straight through.
         # Nothing downstream mutates it, and avoiding a full copy matters at z=0,
         # where the array can be many GB.
         return np.asarray(data, dtype=np.float32)
@@ -741,8 +758,17 @@ def build_pyramid(
         report(f"reading {input_paths[0].name} …")
         data, header = _read_input(input_paths[0])
         native_h, native_w = int(data.shape[0]), int(data.shape[1])
-        native_npy = _choose_npy_dir(output_dir, data.nbytes, report) / NATIVE_NPY_NAME
-        np.save(native_npy, data)
+        staged_bytes = data.size * np.dtype(np.float32).itemsize
+        stage_dir = _choose_npy_dir(output_dir, staged_bytes, report)
+        if stage_dir == output_dir:
+            # Keep partial writes private even when scratch is unavailable.
+            stage_dir = Path(tempfile.mkdtemp(prefix="fitsgl-native-", dir=output_dir))
+        native_npy = stage_dir / NATIVE_NPY_NAME
+        try:
+            _stage_native(native_npy, data)
+        except BaseException:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
         del data
         source_file = input_paths[0].name
     else:

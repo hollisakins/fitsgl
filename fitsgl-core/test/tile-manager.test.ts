@@ -207,6 +207,17 @@ describe('ringTiles (prefetch margin)', () => {
     expect(keys(ring).has('2,2')).toBe(true);
   });
 
+  it('keeps the closest margin tiles in a stable order when constrained', () => {
+    const bounds = { x0: 512, y0: 512, x1: 768, y1: 768 };
+    expect(ringTiles(g, bounds, 1, 8)).toEqual(ringTiles(g, bounds, 1));
+    expect(ringTiles(g, bounds, 1, 0)).toEqual([]);
+    expect(ringTiles(g, bounds, 1, -1)).toEqual([]);
+    // Equidistant side neighbours precede corners, with row-major tie breaking.
+    const limited = ringTiles(g, bounds, 1, 4);
+    expect(limited.map((t) => [t.tileX, t.tileY])).toEqual([[2, 1], [1, 2], [3, 2], [2, 3]]);
+    expect(ringTiles(g, bounds, 1, 2)).toEqual(limited.slice(0, 2));
+  });
+
   it('returns [] for margin 0 or a non-overlapping viewport', () => {
     expect(ringTiles(g, { x0: 0, y0: 0, x1: 512, y1: 512 }, 0)).toEqual([]);
     expect(ringTiles(g, { x0: 5000, y0: 5000, x1: 6000, y1: 6000 }, 1)).toEqual([]);

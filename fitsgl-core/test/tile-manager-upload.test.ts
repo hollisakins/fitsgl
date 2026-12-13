@@ -220,6 +220,62 @@ describe('TileManager request cancellation (P6a)', () => {
     }),
   );
 
+  it('drops stale decoded tiles before upload and allows immediate re-request', async () => {
+    const { gl, created } = fakeGl();
+    const mgr = new TileManager(gl, fakePyramid(), MULTI_GEOMS, 200, () => {});
+    mgr.request(0, 2, 2);
+    mgr.request(0, 3, 3);
+    mgr.request(3, 0, 0);
+    mgr.request(5, 0, 0);
+    await settle();
+    mgr.cancelExcept(0, new Set(['0/3/3']), [0, 1, 5]);
+    expect(mgr.flushUploads(1)).toBe(1);
+    expect(mgr.has(0, 3, 3)).toBe(true);
+    expect(mgr.flushUploads(8)).toBe(0);
+    expect(mgr.has(5, 0, 0)).toBe(true);
+    expect(created()).toBe(2);
+    mgr.request(0, 2, 2);
+    await settle();
+    mgr.flushUploads(8);
+    expect(mgr.has(0, 2, 2)).toBe(true);
+    mgr.destroy();
+  });
+
+  it('expires only idle textures when below budget', async () => {
+    const { gl, deleted } = fakeGl();
+    const mgr = new TileManager(gl, fakePyramid(), GEOMS, 200, () => {});
+    mgr.frame = 1;
+    mgr.request(0, 0, 0);
+    mgr.request(0, 1, 0);
+    await settle();
+    mgr.flushUploads(2);
+    mgr.frame = 3;
+    mgr.evict(2);
+    expect(deleted()).toBe(0);
+    mgr.frame++;
+    mgr.acquire(0, 1, 0);
+    mgr.evict(2);
+    expect(deleted()).toBe(1);
+    expect(mgr.has(0, 1, 0)).toBe(true);
+    mgr.destroy();
+  });
+
+  it.each([true, false])('redraws on pan-back before abort settles (reject=%s)', async (reject) => {
+    const { gl, created } = fakeGl();
+    const pyramid = reject ? hangingPyramid().pyramid : fakePyramid();
+    let draws = 0;
+    const mgr = new TileManager(gl, pyramid, GEOMS, 200, () => { draws++; });
+    mgr.request(0, 2, 2);
+    mgr.cancelExcept(0, new Set(), [0]);
+    mgr.request(0, 2, 2);
+    mgr.request(0, 2, 2);
+    await settle();
+    expect(draws).toBe(1);
+    expect(mgr.flushUploads(8)).toBe(0);
+    expect(created()).toBe(0);
+    mgr.destroy();
+  });
+
   it('cancelExcept aborts an in-flight fetch outside the retain set; nothing uploads and it can be re-requested', async () => {
     const { pyramid, calls } = hangingPyramid();
     const { gl, created } = fakeGl();

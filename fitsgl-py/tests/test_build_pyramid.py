@@ -11,6 +11,7 @@ from fitsgl.build_pyramid import (
     _choose_npy_dir,
     _downsample,
     _scratch_dir,
+    _stage_native,
     _supertile_blocks,
     build_pyramid,
     estimate_noise,
@@ -686,3 +687,19 @@ def test_tile_max_handles_ragged_edges():
     block[100, 600] = 3.0  # tile (0, 2)
     assert _tile_max(block, 256).tolist() == [[1.0, 0.0, 3.0], [0.0, 0.0, 7.0]]
     assert _tile_max(np.full((512, 256), 2.0), 256).tolist() == [[2.0], [2.0]]
+
+@pytest.mark.parametrize("dtype", [">f4", ">f8", "<f4", "<f8"])
+def test_staged_native_matches_worker_cast(tmp_path, dtype):
+    raw = np.random.default_rng(8).normal(size=(1027, 2051)).astype(dtype)
+    raw[1, :6] = [np.nan, -0.0, 0.0, np.inf, -np.inf, 1e-40]
+    path = tmp_path / "stage.npy"
+    _stage_native(path, raw)
+    staged = np.load(path, mmap_mode="r")
+    assert staged.dtype == np.dtype(np.float32)
+    assert staged.nbytes == 4 * raw.size
+    assert np.shares_memory(staged, _downsample(staged, 1))
+    for factor in (1, 2, 4, 8):
+        np.testing.assert_array_equal(
+            _downsample(raw, factor).view(np.uint32),
+            _downsample(staged, factor).view(np.uint32),
+        )

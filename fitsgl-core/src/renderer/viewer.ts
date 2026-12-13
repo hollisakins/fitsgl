@@ -1836,13 +1836,7 @@ export class FitsViewer {
     // (a desync would let a band evict tiles its siblings still need to composite).
     for (const m of this.bandManagers) m.frame = this.frameCounter;
 
-    // Drain a bounded number of pending GPU uploads per band before drawing, so a
-    // burst of decoded tiles can't stall the frame; uploaded tiles draw this frame.
-    // The upload timestamp stamps each tile's crossfade-in start.
     let queuedUploads = 0;
-    for (const m of this.bandManagers) {
-      queuedUploads += m.flushUploads(MAX_UPLOADS_PER_FRAME, this.frameNow);
-    }
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1903,28 +1897,26 @@ export class FitsViewer {
         this.camera.centerX,
         this.camera.centerY,
       );
-      visibleTileCount = tiles.length;
-      if (this.mode === 'rgb') this.drawRgbTiles(orient, geom, level, tiles);
-      else if (this.mode === 'multiband') this.drawMultiBandTiles(orient, geom, level, tiles);
-      else this.drawSingleBandTiles(orient, geom, level, tiles);
+      const parentLevel = level + 1;
+      const parentGeom = level < this.displayMaxLevel ? this.geoms.get(parentLevel) : undefined;
+      const parents = parentGeom === undefined ? [] : visibleTiles(parentGeom, bounds);
 
-      // Prefetch ring (P5) + cancel abandoned in-flight fetches (P6a/P6b). The
-      // retention region is the visible tiles plus a one-tile margin. The ring is
-      // requested on a leading-edge throttle DURING motion (and again once idle), so
-      // a pan/zoom keeps a warm edge ahead of the viewport instead of starting cold;
-      // any in-flight fetch at this level outside the region is aborted (a tile the
-      // user scrolled away from before it loaded).
-      const prefetchNow =
-        this.cameraIdle || this.frameNow - this.lastPrefetchAt >= PREFETCH_THROTTLE_MS;
-      if (prefetchNow) this.lastPrefetchAt = this.frameNow;
-      const ring = ringTiles(geom, bounds, PREFETCH_MARGIN);
+      // Reserve visible tiles and their parents before prefetching. Otherwise
+      // each idle frame can re-request the ring tiles the last frame evicted,
+      // keeping the render loop alive. primeFloor budgets the floor separately.
+      const parentCost = parentLevel === this.displayMaxLevel ? 0 : parents.length;
+      const spare = level === this.displayMaxLevel
+        ? Infinity
+        : this.textureBudget - tiles.length - parentCost;
+      const ring = ringTiles(geom, bounds, PREFETCH_MARGIN, spare);
       const retain = new Set<string>();
       for (const t of tiles) retain.add(tileKey(level, t.tileX, t.tileY));
       for (const t of ring) retain.add(tileKey(level, t.tileX, t.tileY));
-      if (prefetchNow) {
-        for (const t of ring) {
-          for (const m of this.bandManagers) m.request(level, t.tileX, t.tileY);
-        }
+      // The displayed level gets per-key filtering even when it is the
+      // pinned floor. Preserve its entire grid or the idle retry below
+      // would repeatedly request offscreen tiles that we just discarded.
+      if (level === this.displayMaxLevel) {
+        for (const t of this.floorTiles) retain.add(tileKey(level, t.tileX, t.tileY));
       }
       // Levels whose in-flight fetches this frame still wants: the displayed
       // level (filtered per-key by `retain`), its parent (the Option A prefetch
@@ -1937,6 +1929,26 @@ export class FitsViewer {
       const keepLevels = [Math.max(0, level - 1), level, level + 1, this.displayMaxLevel];
       for (const m of this.bandManagers) m.cancelExcept(level, retain, keepLevels);
 
+      // Filter before spending this frame's GPU budget on decoded tiles.
+      for (const m of this.bandManagers) {
+        queuedUploads += m.flushUploads(MAX_UPLOADS_PER_FRAME, this.frameNow);
+      }
+
+      visibleTileCount = tiles.length;
+      if (this.mode === 'rgb') this.drawRgbTiles(orient, geom, level, tiles);
+      else if (this.mode === 'multiband') this.drawMultiBandTiles(orient, geom, level, tiles);
+      else this.drawSingleBandTiles(orient, geom, level, tiles);
+
+      // Request the same budgeted margin retained above, throttled during
+      // motion and again once idle to keep the edge warm for the next pan.
+      const prefetchNow =
+        this.cameraIdle || this.frameNow - this.lastPrefetchAt >= PREFETCH_THROTTLE_MS;
+      if (prefetchNow) this.lastPrefetchAt = this.frameNow;
+      if (prefetchNow) {
+        for (const t of ring) {
+          for (const m of this.bandManagers) m.request(level, t.tileX, t.tileY);
+        }
+      }
       // Option A: keep the next-coarser PARENT level warm so a zoom-out lands on
       // already-resident tiles — and so any still-missing target tile falls back
       // on a one-step-coarser ancestor — instead of jumping straight to the pinned
@@ -1947,16 +1959,10 @@ export class FitsViewer {
       // prefetches are never cancelled while the camera stays at this level.
       // Skipped at the floor level (its tiles are already pinned, and nothing
       // coarser is ever displayed).
-      if (level < this.displayMaxLevel) {
-        const parentLevel = level + 1;
-        const parentGeom = this.geoms.get(parentLevel);
-        if (parentGeom !== undefined) {
-          for (const t of visibleTiles(parentGeom, bounds)) {
-            for (const m of this.bandManagers) {
-              if (prefetchNow) m.request(parentLevel, t.tileX, t.tileY);
-              m.acquire(parentLevel, t.tileX, t.tileY);
-            }
-          }
+      for (const t of parents) {
+        for (const m of this.bandManagers) {
+          if (prefetchNow) m.request(parentLevel, t.tileX, t.tileY);
+          m.acquire(parentLevel, t.tileX, t.tileY);
         }
       }
 
