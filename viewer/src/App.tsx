@@ -1,5 +1,10 @@
-import { useEffect, useState } from 'react';
-import { FitsExplorer, type ExplorerField } from '@fitsgl/core/react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  DiagnosticsButton,
+  DiagnosticsPanel,
+  FitsExplorer,
+  type ExplorerField,
+} from '@fitsgl/core/react';
 import {
   formatDec,
   formatRA,
@@ -13,6 +18,7 @@ import {
 } from '@fitsgl/core';
 import DecodeWorker from '@fitsgl/core/worker?worker';
 import { CollectionPicker } from './CollectionPicker.js';
+import { isStressRunning, onStressChange, stopStress, stress } from './diagnostics.js';
 
 /**
  * Decode-worker wiring. The core's default factory does
@@ -115,11 +121,55 @@ function tooltip(m: ResolvedMarker): string {
   return lines.join('\n');
 }
 
+/**
+ * Whether to show the diagnostics panel: always on a dev/preview build, and on a
+ * shipped site when the URL carries `?debug`.
+ */
+const SHOW_DIAGNOSTICS =
+  ((import.meta.env.VITE_FITSGL_DATASET as string | undefined) ?? '') !== '' ||
+  new URLSearchParams(window.location.search).has('debug');
+
+/**
+ * The diagnostics panel plus this app's stress-test control. Rendered at the app
+ * root — outside the viewer — so it is there on the loading and error screens too.
+ */
+function Diagnostics() {
+  const running = useSyncExternalStore(onStressChange, isStressRunning);
+  if (!SHOW_DIAGNOSTICS) return null;
+  return (
+    <DiagnosticsPanel
+      status={running ? 'stress running' : undefined}
+      actions={
+        running ? (
+          <DiagnosticsButton onClick={() => stopStress()}>Stop stress test</DiagnosticsButton>
+        ) : (
+          <DiagnosticsButton
+            onClick={() => {
+              void stress().catch((e: unknown) => console.error(e));
+            }}
+          >
+            Run stress test
+          </DiagnosticsButton>
+        )
+      }
+    />
+  );
+}
+
 type Resolved =
   | { kind: 'collection'; collection: Collection }
   | { kind: 'field'; config: FitsglConfig };
 
 export function App() {
+  return (
+    <>
+      <Page />
+      <Diagnostics />
+    </>
+  );
+}
+
+function Page() {
   const [state, setState] = useState<Resolved | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [siblings, setSiblings] = useState<ExplorerField[] | null>(null);

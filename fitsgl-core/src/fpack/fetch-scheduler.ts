@@ -26,8 +26,18 @@
 
 import { beginDiagOp, registerDiagGauge } from '../diagnostics.js';
 
-/** Default cap on simultaneous tile fetches (shared by every band on the page). */
-export const DEFAULT_MAX_CONCURRENT_FETCHES = 16;
+/**
+ * Default cap on simultaneous tile fetches (shared by every band on the page).
+ *
+ * Measured against a Cloudflare-fronted R2 bucket (headless Firefox, a zoom from
+ * fit to 1:1 on a 7-band composite = 336 tiles to fill): ~3.2 s at 16, ~1.9 s at
+ * 32, ~1.4 s at 64, ~1.1 s at 100. Cloudflare allows 100 concurrent HTTP/2
+ * streams per connection, so 100 is effectively "uncapped"; 64 keeps most of
+ * that speed while bounding how many already-stale fetches can be in flight.
+ * The cap is about throughput only — the queue (not the cap) is what removes
+ * the request resets.
+ */
+export const DEFAULT_MAX_CONCURRENT_FETCHES = 64;
 /** Default per-fetch timeout. A healthy tile fetch takes well under a second. */
 export const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 
@@ -60,10 +70,14 @@ export class FetchScheduler {
   private droppedWhileQueued = 0;
   private timedOut = 0;
 
+  /** Current cap on simultaneous fetches; change it with `setMaxConcurrent`. */
+  maxConcurrent: number;
+
   constructor(
-    readonly maxConcurrent: number = DEFAULT_MAX_CONCURRENT_FETCHES,
+    maxConcurrent: number = DEFAULT_MAX_CONCURRENT_FETCHES,
     readonly timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
   ) {
+    this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
     registerDiagGauge('fetch-scheduler', () => ({
       maxConcurrent: this.maxConcurrent,
       active: this.active,
@@ -72,6 +86,13 @@ export class FetchScheduler {
       droppedWhileQueued: this.droppedWhileQueued,
       timedOut: this.timedOut,
     }));
+  }
+
+  /** Change the concurrency cap at runtime (takes effect immediately). */
+  setMaxConcurrent(n: number): void {
+    if (!Number.isFinite(n)) return;
+    this.maxConcurrent = Math.max(1, Math.floor(n));
+    this.pump();
   }
 
   /**

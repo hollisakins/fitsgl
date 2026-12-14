@@ -24,7 +24,7 @@ export type { Manifest, LevelInfo, SupertileInfo, SupertileMatch } from './manif
 export { TilePyramid } from './fpack/tile-source.js';
 export type { TilePyramidOptions } from './fpack/tile-source.js';
 // The tile-fetch queue (concurrency cap + timeout) behind `TilePyramidOptions.fetchScheduler`.
-export { FetchScheduler } from './fpack/fetch-scheduler.js';
+export { FetchScheduler, defaultFetchScheduler } from './fpack/fetch-scheduler.js';
 // `WorkerLike` is already part of the public surface via
 // `TilePyramidOptions.workerFactory`; exporting the name lets a bundler host
 // type its factory (e.g. a Vite `?worker` constructor) without indexed-access
@@ -227,3 +227,22 @@ export type {
   DiagStageStats,
   DiagEvent,
 } from './diagnostics.js';
+// Stall watchdog + view load progress on top of the snapshot (framework-free;
+// the React tier wraps these as `<TileLoadingBar>` / `<DiagnosticsPanel>`).
+export {
+  subscribeDiagnostics,
+  currentDiagnostics,
+  stallReason,
+  tileLoadProgress,
+  buildDiagnosticsReport,
+  setDiagnosticsReportExtra,
+  lastStallReport,
+  clearLastStallReport,
+  diagnosticsStallCount,
+  STALL_MS,
+} from './diagnostics-watch.js';
+export type {
+  DiagnosticsState,
+  DiagnosticsReport,
+  TileLoadProgress,
+} from './diagnostics-watch.js';

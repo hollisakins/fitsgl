@@ -353,6 +353,47 @@ reachable in React via `handle.getViewer()`):
 `TilePyramid` itself exposes `getTile(level, tileX, tileY, signal?)`,
 `prefetchTileIndex(level, tileX, tileY)`, `getManifest()`, and `destroy()`.
 
+## Loading feedback and diagnostics
+
+`<FitsExplorer>` shows a slim progress bar along its top edge while the current
+view is still filling in (`loadingBar={false}` turns it off), and with
+`diagnostics` it adds a status chip that expands into the tile-pipeline state and
+opens itself if the viewer stalls.
+
+Around a bare `<FitsViewer>` (or anywhere else on the page — these read a
+page-wide recorder, not a particular viewer instance) use the pieces directly:
+
+```tsx
+import { FitsViewer, TileLoadingBar, DiagnosticsPanel, useTileLoadProgress } from '@fitsgl/core/react';
+
+function Map() {
+  const progress = useTileLoadProgress(); // { loaded, needed, fraction, loading } | null
+  return (
+    <div style={{ position: 'relative', height: '100%' }}>
+      <FitsViewer config={config} />
+      <TileLoadingBar />                       {/* pins to the top edge of this div */}
+      {progress?.loading && <span>{progress.loaded}/{progress.needed} tiles</span>}
+      {debug && <DiagnosticsPanel />}          {/* fixed bottom-left chip; `style` to move it */}
+    </div>
+  );
+}
+```
+
+`progress` counts the visible tiles (summed over bands) drawn at the target
+resolution, so it measures "is what I'm looking at sharp yet", not bytes.
+`<DiagnosticsPanel>` takes `actions` (extra buttons) and `status` (text on the
+chip). Without React, `subscribeDiagnostics(({ progress, stall, snapshot }) => …)`
+from `@fitsgl/core` delivers the same state about five times a second, and
+`buildDiagnosticsReport()` returns the JSON report the panel's Copy button
+produces. See `docs/dev-preview.md` for reading a stall report.
+
+**Tile-fetch concurrency.** Tile requests wait in a page-wide queue with at most
+64 on the network at once; a request you pan away from while it is still waiting
+is dropped without touching the network, and one already sent is left to finish
+and cached. To change the cap: `defaultFetchScheduler.setMaxConcurrent(n)`
+(from `@fitsgl/core`), or pass your own `fetchScheduler: new FetchScheduler(n)`
+in `tileOptions`.
+
 ## Other useful core exports
 
 A non-exhaustive tour of `@fitsgl/core`:

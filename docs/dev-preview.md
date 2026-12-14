@@ -119,8 +119,11 @@ a watchdog on top of it. No DevTools needed.
   fetches) are stages like any other.
 - **Without the panel** (a production site, no `?debug`): the watchdog still
   runs. A stall logs `[fitsgl] viewer stalled: …` to the console and saves the
-  report; `window.__fitsgl.lastStall()` returns it, `window.__fitsgl.report()`
-  takes a fresh one, and `window.__fitsgl.showPanel()` shows the panel.
+  report; `window.__fitsgl.lastStall()` returns it and `window.__fitsgl.report()`
+  takes a fresh one. Reload with `?debug` to get the panel.
+- **Tuning load speed:** `window.__fitsgl.setFetchCap(n)` changes how many tile
+  requests may be on the network at once (default 64) without a rebuild; the
+  panel's `network:` line shows slots in use and how many tiles are waiting.
 
 A stall means one of: an operation pending for more than 10 s, visible tiles
 that nothing is loading with no frame scheduled, or a lost WebGL context.
