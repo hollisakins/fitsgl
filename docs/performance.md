@@ -72,6 +72,23 @@ A separate CLI smoke test used four 5,000 × 5,000 cells at offsets (0, 0),
 with 400 MB of staged pixels. These local runs do not measure cluster I/O
 or predict wall time for a complete field.
 
+### Parallel supertile builds
+
+For placed bands the parent indexes cells by supertile, preserving input
+order in overlaps. It schedules blocks touching the most cells first,
+including coarse levels with large input footprints. Each worker writes
+and verifies one file at a time. The parent restores row-major order and
+the first filename before writing each level's metadata.
+
+On macOS, the same four-cell test above used six workers, verification on
+and eight render tiles per supertile axis. Compared with `7978ff7`, the
+number of jobs rose from 11 to 68. In three alternating runs the median
+time from the start of level building to the completed pyramid fell from
+5.64 s to 2.69 s. Concurrent z0 jobs rose from one to six. All 223,241,367
+decoded samples matched bitwise, along with the FITS image headers and
+JSON sidecars. Staging is excluded. Larger supertiles increase per-worker
+memory and can limit the useful process count.
+
 ## Renderer
 
 Filter queued uploads before spending the eight uploads per band per frame.

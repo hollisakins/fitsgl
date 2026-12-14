@@ -138,6 +138,54 @@ def test_failed_placement_cleans_private_stage(tmp_path, monkeypatch):
     assert existing.read_bytes() == b"unrelated file"
 
 
+def test_parallel_supertile_jobs_match_serial(tmp_path):
+    """A later input covers the top left. File order must still be row-major."""
+    base, hdr, _ = generate_synthetic_mosaic(shape=(327, 451), seed=17)
+    base[:128, :128] = np.nan  # occupied block with no data
+    paths = [tmp_path / "a.fits", tmp_path / "b.fits"]
+    a, ha = _crop_tile(base, hdr, 129, 327, 193, 451)
+    b, hb = _crop_tile(base, hdr, 0, 201, 0, 258)
+    _write(paths[0], a + 1, ha)
+    _write(paths[1], b, hb)
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    options = dict(tile_size=64, supertile_blocks=2, stem="band")
+    build_pyramid(paths, serial, processes=1, **options)
+    logs = []
+    m = build_pyramid(paths, parallel, processes=5, on_progress=logs.append, **options)
+    # Four levels, but ten occupied blocks at z0 and four at z1 alone.
+    assert len(m.levels) == 4
+    assert any("16 jobs on 5 worker" in line for line in logs)
+    assert len(m.levels[0].supertiles) == 9
+    assert m.levels[0].filename == "band_z0_2_0.fits.fz"
+    assert sorted(p.name for p in parallel.iterdir()) == sorted(p.name for p in serial.iterdir())
+    for sidecar in ("manifest.json", "header.json"):
+        assert (serial / sidecar).read_bytes() == (parallel / sidecar).read_bytes()
+    for level in m.levels:
+        origins = [(st.tile_origin[1], st.tile_origin[0]) for st in level.supertiles]
+        assert origins == sorted(set(origins))
+        for st in level.supertiles:
+            with fits.open(serial / st.filename) as ref, fits.open(parallel / st.filename) as test:
+                assert ref[1].header == test[1].header
+                np.testing.assert_array_equal(ref[1].data.view("u4"), test[1].data.view("u4"))
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_parallel_job_failure_leaves_no_manifest_or_scratch(tmp_path, monkeypatch, empty):
+    scratch, out = tmp_path / "scratch", tmp_path / "out"
+    scratch.mkdir()
+    monkeypatch.setenv("FITSGL_SCRATCH", str(scratch))
+    data, hdr, _ = generate_synthetic_mosaic(shape=(128, 256), seed=19)
+    if empty:
+        data[:] = np.nan
+    paths = [tmp_path / "left.fits", tmp_path / "right.fits"]
+    for i, path in enumerate(paths):
+        _write(path, *_crop_tile(data, hdr, 0, 128, i * 128, (i + 1) * 128))
+    with pytest.raises(RuntimeError, match="entirely NaN" if empty else "byte budget"):
+        build_pyramid(paths, out, tile_size=128, supertile_blocks=1, processes=2, size_budget_bytes=1)
+    assert not (out / "manifest.json").exists()
+    assert list(scratch.iterdir()) == []
+
+
 def test_pretiled_assembles_and_reconstructs(tmp_path):
     base, hdr, _ = generate_synthetic_mosaic(shape=(384, 512), seed=5, nan_fraction=0.05)
     base = base.astype(np.float32)

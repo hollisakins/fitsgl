@@ -82,7 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--processes",
         type=int,
         default=None,
-        help="Worker processes for level building (default: auto, one per level capped at cpu count).",
+        help="Maximum workers. Pre-tiled inputs parallelize by supertile "
+        "(default: smaller of level count and CPU count).",
     )
     pb.add_argument(
         "--no-verify",
@@ -141,7 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--processes",
         type=int,
         default=None,
-        help="Worker processes for level building (default: auto, one per level capped at cpu count).",
+        help="Maximum workers. Pre-tiled inputs parallelize by supertile "
+        "(default: smaller of level count and CPU count).",
     )
     pdm.add_argument(
         "--no-verify", action="store_true", help="Skip the per-level read-back verification."

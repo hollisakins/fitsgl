@@ -23,7 +23,8 @@ import shutil
 import tempfile
 import warnings
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from multiprocessing import Pool
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
@@ -506,7 +507,7 @@ def _read_input(input_path: Path, *, memmap: bool | None = None) -> tuple[np.nda
 
 
 # --------------------------------------------------------------------------- #
-# Per-level worker (module-level so it is picklable for multiprocessing)
+# Build jobs (module-level so they are picklable for multiprocessing)
 # --------------------------------------------------------------------------- #
 @dataclass
 class _LevelTask:
@@ -523,6 +524,41 @@ class _LevelTask:
     native_shape: tuple[int, int]
     placements: tuple[PlacedTile, ...]
     verify: bool = True
+    block: tuple[int, int, int, int] | None = None  # (tx0, ty0, snx, sny) or whole level
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        h, w = self.native_shape
+        return h // self.factor, w // self.factor
+
+    def wcs(self) -> WCS:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return _scale_wcs(WCS(self.header), self.factor)
+
+
+def _placed_jobs(level: _LevelTask) -> list[_LevelTask]:
+    """Index cells onto occupied supertiles, preserving input order for ties."""
+    h, w = level.shape
+    n_ty, n_tx = _tile_count(level.shape, level.tile_size)
+    k = level.supertile_blocks
+    span = k * level.tile_size * level.factor  # native pixels per supertile side
+    groups: dict[tuple[int, int], list[PlacedTile]] = {}
+    for tile in level.placements:
+        # Only complete downsampling blocks survive the level's right/bottom trim.
+        x1 = min(tile.x1, w * level.factor)
+        y1 = min(tile.y1, h * level.factor)
+        if tile.x0 >= x1 or tile.y0 >= y1:
+            continue
+        for by in range(tile.y0 // span, (y1 - 1) // span + 1):
+            for bx in range(tile.x0 // span, (x1 - 1) // span + 1):
+                groups.setdefault((bx * k, by * k), []).append(tile)
+
+    jobs = []
+    for (tx, ty), tiles in groups.items():
+        block = tx, ty, min(k, n_tx - tx), min(k, n_ty - ty)
+        jobs.append(replace(level, placements=tuple(tiles), block=block))
+    return jobs
 
 
 def _check_descriptor_overflow(bintable_header: fits.Header, z: int) -> None:
@@ -589,50 +625,32 @@ def _write_supertile(
     return zcmptype
 
 
-def _build_level(task: _LevelTask) -> dict:
-    """Build, write, and verify one pyramid level as one or more supertiles.
-
-    The level is partitioned into ``K×K``-render-tile supertiles (``K`` =
-    ``task.supertile_blocks``); each is written as a standalone ``.fits.fz`` and its
-    placement (origin + tile count) recorded. A level that fits in one block is the
-    common, un-chunked case (a single ``{stem}_z{z}.fits.fz``, byte-identical to the
-    pre-supertile layout). Returns a LevelInfo dict.
-
-    The native array is read via a **read-only** memory-map of the shared ``.npy``
-    (mode ``r``), so every level worker shares one copy through the OS page cache.
-    Read-only (``MAP_SHARED``/``PROT_READ``) is deliberate over copy-on-write
-    (``mode="c"``): nothing here mutates ``native`` (``_downsample`` only reads it,
-    copying each supertile out via ``ascontiguousarray``), and under strict overcommit
-    (``vm.overcommit_memory=2``) a copy-on-write mapping reserves its FULL size as
-    commit charge per worker even though no page is ever written — N workers × a
-    multi-GB mosaic blows the commit limit and OOMs at ``mmap()``. A read-only mapping
-    charges nothing.
-    """
+def _build_job(task: _LevelTask) -> tuple[int, list[SupertileInfo], str]:
+    """Write one placed supertile or one whole unpadded single-image level."""
+    # Read-only mappings share the OS page cache. A copy-on-write mapping would
+    # reserve the entire file per process under strict Linux overcommit.
     native = np.load(task.native_npy, mmap_mode="r")
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        native_wcs = WCS(task.header)
-
-    if task.placements:
-        from .placed_tiles import placed_supertile
-    else:
-        level = _downsample(native, task.factor)
-    level_wcs = _scale_wcs(native_wcs, task.factor)
-    level_header = level_wcs.to_header(relax=True)
-
+    level_wcs = task.wcs()
     ts = task.tile_size
-    h, w = (n // task.factor for n in task.native_shape)
-    n_ty, n_tx = _tile_count((h, w), ts)
-    blocks = _supertile_blocks(n_tx, n_ty, task.supertile_blocks)
-    single = len(blocks) == 1
+    h, w = task.shape
+    n_ty, n_tx = _tile_count(task.shape, ts)
+    # Filename convention depends on the full grid, even with one occupied block.
+    single = max(n_tx, n_ty) <= task.supertile_blocks
+    if task.block is not None:
+        from .placed_tiles import placed_supertile
+
+        blocks = [task.block]
+    else:
+        # This path still reduces the whole level. Do it just once.
+        level = _downsample(native, task.factor)
+        blocks = _supertile_blocks(n_tx, n_ty, task.supertile_blocks)
 
     supertiles: list[SupertileInfo] = []
     zcmptype = ""
     for (tx0, ty0, snx, sny) in blocks:
         x0, y0 = tx0 * ts, ty0 * ts
         x1, y1 = min((tx0 + snx) * ts, w), min((ty0 + sny) * ts, h)
-        if task.placements:
+        if task.block is not None:
             sub = placed_supertile(native, task.placements, task.factor, w, x0, y0, x1, y1)
             if sub is None:
                 continue
@@ -651,7 +669,7 @@ def _build_level(task: _LevelTask) -> dict:
 
         if single:
             filename = f"{task.stem}_z{task.z}.fits.fz"
-            sub_header = level_header
+            sub_header = level_wcs.to_header(relax=True)
         else:
             filename = f"{task.stem}_z{task.z}_{tx0}_{ty0}.fits.fz"
             # Self-describing cutout: shift CRPIX to the crop origin so the file's own
@@ -676,25 +694,74 @@ def _build_level(task: _LevelTask) -> dict:
             SupertileInfo(filename=filename, tile_origin=[tx0, ty0], tile_count=[snx, sny])
         )
 
+    return task.z, supertiles, zcmptype
+
+
+def _level_info(task: _LevelTask, supertiles: list[SupertileInfo], compression: str) -> LevelInfo:
+    """Restore row-major manifest order regardless of worker completion order."""
     if not supertiles:
-        # Every block was all-NaN — the band has no finite pixels at this level (and,
-        # since coarser levels only gain coverage, nowhere). A misconfigured band.
         raise RuntimeError(
             f"z={task.z}: level is entirely NaN (no finite data) — check the band's inputs."
         )
-
-    level_info = LevelInfo(
+    supertiles.sort(key=lambda st: (st.tile_origin[1], st.tile_origin[0]))
+    level_wcs = task.wcs()
+    level_header = level_wcs.to_header(relax=True)
+    return LevelInfo(
         z=task.z,
         filename=supertiles[0].filename,
-        compression=zcmptype,
+        compression=compression,
         lossless=False,
-        shape=[h, w],
-        fpack_tile_count=[n_ty, n_tx],
+        shape=list(task.shape),
+        fpack_tile_count=_tile_count(task.shape, task.tile_size),
         pixel_scale_arcsec=_pixel_scale_arcsec(level_wcs),
         wcs={k: level_header[k] for k in level_header},
         supertiles=supertiles,
     )
-    return level_info.to_dict()
+
+
+def _build_levels(
+    tasks: list[_LevelTask], processes: int | None, report: Callable[[str], None],
+) -> list[LevelInfo]:
+    """Share one process pool across levels, including independent files at the same z."""
+    jobs: list[_LevelTask] = []
+    remaining: list[int] = []
+    for task in tasks:
+        batch = _placed_jobs(task) if task.placements else [task]
+        if not batch:
+            raise RuntimeError(
+                f"z={task.z}: level is entirely NaN (no finite data) — check the band's inputs."
+            )
+        remaining.append(len(batch))
+        jobs.extend(batch)
+    # Start broad coarse reductions and crowded blocks early. Keep the automatic
+    # process cap for memory safety. An explicit -p can use the entire queue.
+    jobs.sort(key=lambda job: len(job.placements), reverse=True)
+    n_proc = min(len(jobs), processes or min(len(tasks), os.cpu_count() or 1))
+    vnote = "" if tasks[0].verify else " · verify off"
+    report(f"building {len(tasks)} levels in {len(jobs)} jobs on {n_proc} worker(s) …" + vnote)
+    tiles: list[list[SupertileInfo]] = [[] for _ in tasks]
+    compression = [""] * len(tasks)
+    levels: list[LevelInfo] = []
+    with (Pool(processes=n_proc) if n_proc > 1 else nullcontext()) as pool:
+        results = (
+            pool.imap_unordered(_build_job, jobs, chunksize=1)
+            if pool is not None else map(_build_job, jobs)
+        )
+        for done, (z, written, codec) in enumerate(results, 1):
+            if written:
+                tiles[z].extend(written)
+                compression[z] = codec
+            remaining[z] -= 1
+            if not remaining[z]:
+                level = _level_info(tasks[z], tiles[z], compression[z])
+                levels.append(level)
+                report(
+                    f"  z{z} done — {level.shape[0]}×{level.shape[1]} "
+                    f"({len(levels)}/{len(tasks)} levels, {done}/{len(jobs)} jobs)"
+                )
+            elif done % 25 == 0:
+                report(f"  {done}/{len(jobs)} jobs done")
+    return sorted(levels, key=lambda lvl: lvl.z)
 
 
 # --------------------------------------------------------------------------- #
@@ -741,7 +808,8 @@ def build_pyramid(
         Hard per-file ceiling (default 512 MB). A supertile over this raises rather
         than shipping a silently-uncacheable file; lower ``supertile_blocks`` if hit.
     processes
-        Worker process count. Defaults to one per level (capped at cpu count).
+        Maximum workers. Placed inputs can run multiple supertiles per level in
+        parallel. Auto caps workers at the smaller of CPU and level counts.
     verify
         Read each written level back and check the lossy round-trip (NaN mask +
         quantization tolerance). Default True; set False to skip the second full
@@ -764,6 +832,8 @@ def build_pyramid(
     """
     if supertile_blocks < 1:
         raise ValueError(f"supertile_blocks must be >= 1 (got {supertile_blocks})")
+    if processes is not None and processes < 1:
+        raise ValueError(f"processes must be >= 1 (got {processes})")
     raw_inputs = input_path if isinstance(input_path, (list, tuple)) else [input_path]
     input_paths = [Path(p) for p in raw_inputs]
     if not input_paths:
@@ -831,30 +901,7 @@ def build_pyramid(
             for z in range(N + 1)
         ]
 
-        # One process per level -- CompImageHDU writing is not thread-safe within a
-        # level, and levels are fully independent, so process-per-level is the clean
-        # parallel unit. Single level -> run inline to avoid Pool overhead.
-        vnote = "" if verify else " · verify off"
-        if len(tasks) == 1:
-            report("building 1 level (z=0) …" + vnote)
-            level_dicts = [_build_level(tasks[0])]
-            report(f"  z0 done — {level_dicts[0]['shape'][0]}×{level_dicts[0]['shape'][1]}")
-        else:
-            n_proc = processes or min(len(tasks), os.cpu_count() or 1)
-            report(f"building {len(tasks)} levels (z=0..{N}) on {n_proc} worker(s) …" + vnote)
-            # imap_unordered so each level reports as it finishes (the largest, z=0,
-            # is last); results are collected then sorted by z below, so order holds.
-            level_dicts = []
-            with Pool(processes=n_proc) as pool:
-                for d in pool.imap_unordered(_build_level, tasks):
-                    level_dicts.append(d)
-                    report(
-                        f"  z{d['z']} done — {d['shape'][0]}×{d['shape'][1]} "
-                        f"({len(level_dicts)}/{len(tasks)})"
-                    )
-
-        levels = [LevelInfo.from_dict(d) for d in level_dicts]
-        levels.sort(key=lambda lvl: lvl.z)
+        levels = _build_levels(tasks, processes, report)
 
         manifest = Manifest(
             source_file=source_file,

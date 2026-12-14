@@ -210,8 +210,8 @@ def build_dataset(
     ``with_site=False``) the bundled SSG viewer (``index.html`` + ``assets/``) so
     the directory is a self-contained, deployable static site. Re-runnable: an
     existing dataset directory is replaced atomically only after the new one is
-    fully built. ``processes`` caps the per-level worker pool (None = auto, one per
-    level up to the cpu count). ``verify`` (default True) reads each level back to
+    fully built. ``processes`` caps the worker pool shared across levels and placed
+    supertiles (None = smaller of level and CPU counts). ``verify`` (default True) reads each level back to
     check the lossy round-trip; set False to skip that second full decode per level
     on very large mosaics. ``on_progress`` (if given) is called with human-readable
     status lines as each band + level builds; defaults to silent.

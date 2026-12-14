@@ -102,7 +102,7 @@ Build a dataset directory from a `fitsgl.toml` (or a whole workspace with `-w`).
 | `-w, --workspace` | — | Build every `[[field]]` in a `fitsgl.workspace.toml`. |
 | `--field NAME` | all | With `-w`: build only this field (by prefix; repeatable). |
 | `-o, --out` | `./dist` | Output root; dataset lands in `<out>/<dataset.name>/`. |
-| `-p, --processes` | auto | Worker processes for level building. |
+| `-p, --processes` | auto | Maximum workers for pyramid building. Auto uses the smaller of the CPU and level counts. |
 | `--no-verify` | off | Skip the per-level read-back check (a second full decode/level). Use for huge mosaics where memory is tight. |
 | `--overwrite` | off | Rebuild every band from scratch (needed after changing a `[build]` knob). |
 | `--no-site` | off | Write data + `fitsgl.json` only; skip the bundled viewer. |
@@ -134,6 +134,20 @@ or it cannot create a private directory there, it stages under the output
 directory. Temporary files are removed on completion or handled failure.
 If local scratch is RAM-backed, budget for the staged data alongside the
 workers. Lower `--processes` to reduce concurrent memory and read demand.
+
+**Parallelism for large fields.** After staging, pre-tiled and shared-grid
+padded bands queue one job per supertile intersecting an input cell. A single
+pool serves all levels. You can set `--processes` above the level count to
+spread the native level across more cores. A single unpadded FITS image
+still runs one job per level. The build log shows the job and worker counts.
+
+Budget memory per worker. With the default 48 × 48 render tiles of 256 × 256
+pixels, one full supertile takes 576 MiB in float32. Verification adds a
+second decoded copy. Allow extra room for compression, temporary arrays,
+Python and the shared input pages. Reducing `[build].supertile_blocks` to
+24 cuts the pixel buffers to one quarter and produces more files. Changing
+this setting requires `--overwrite` to rebuild existing bands. Changing
+`--processes` alone leaves the output layout unchanged.
 
 ### `fitsgl demo`
 
