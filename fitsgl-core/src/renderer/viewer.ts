@@ -14,6 +14,7 @@
 
 import type { TilePyramid } from '../fpack/tile-source.js';
 import type { Manifest } from '../manifest.js';
+import { noteDiagEvent, registerDiagGauge } from '../diagnostics.js';
 import { Camera } from './camera.js';
 import type { WorldBounds } from './camera.js';
 import {
@@ -584,6 +585,17 @@ export class FitsViewer {
   private pressY = 0;
 
   private frameCounter = 0;
+  /** Diagnostics: gauge unregister + WebGL context-loss observation (observe-only). */
+  private unregisterGauge: (() => void) | null = null;
+  private contextLost = false;
+  private readonly onContextLost = (): void => {
+    this.contextLost = true;
+    noteDiagEvent('webgl-context-lost', `frame ${this.frameCounter}`);
+  };
+  private readonly onContextRestored = (): void => {
+    this.contextLost = false;
+    noteDiagEvent('webgl-context-restored', `frame ${this.frameCounter}`);
+  };
   private renderScheduled = false;
   private destroyed = false;
   /** Whether the camera has settled (no move for PREFETCH_IDLE_MS): gates ring
@@ -916,7 +928,61 @@ export class FitsViewer {
     this.syncCanvasSize();
     this.fitToImage();
     this.attachHandlers();
+    this.canvas.addEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
+    this.unregisterGauge = registerDiagGauge('viewer', () => this.diagnosticState());
     this.requestRender();
+  }
+
+  /**
+   * Live render-loop state for `diagnosticsSnapshot` (pulled on demand — no
+   * per-frame cost). `visible` classifies the last frame's visible tiles per band:
+   * a tile that is neither resident, in flight, nor permanently absent is an
+   * `orphan` — nothing is loading it, so it appears only if another frame runs.
+   * Orphans (or long-lived `loading`) with `msSinceLastFrame` large is the
+   * signature of a stalled view.
+   */
+  private diagnosticState(): Record<string, unknown> {
+    const geom = this.geoms.get(this.lastLevel);
+    const tiles = geom !== undefined && this.lastBounds !== null ? visibleTiles(geom, this.lastBounds) : [];
+    const visible = this.bandManagers.map((m) => {
+      let resident = 0;
+      let loading = 0;
+      let absent = 0;
+      let orphan = 0;
+      for (const t of tiles) {
+        if (m.has(t.level, t.tileX, t.tileY)) resident++;
+        else if (m.isInflight(t.level, t.tileX, t.tileY)) loading++;
+        else if (m.absent(t.level, t.tileX, t.tileY)) absent++;
+        else orphan++;
+      }
+      return { resident, loading, absent, orphan };
+    });
+    const floor = this.bandManagers.map((m) => {
+      let resident = 0;
+      for (const t of this.floorTiles) if (m.has(this.displayMaxLevel, t.tileX, t.tileY)) resident++;
+      return resident;
+    });
+    return {
+      mode: this.mode,
+      bands: this.bandManagers.length,
+      frame: this.frameCounter,
+      msSinceLastFrame: this.frameCounter === 0 ? null : Math.round(performance.now() - this.frameNow),
+      renderScheduled: this.renderScheduled,
+      cameraIdle: this.cameraIdle,
+      contextLost: this.contextLost || this.gl.isContextLost(),
+      zoom: this.camera.zoom,
+      center: [Math.round(this.camera.centerX), Math.round(this.camera.centerY)],
+      native: [this.nativeW, this.nativeH],
+      level: this.lastLevel,
+      floorLevel: this.displayMaxLevel,
+      floorTiles: this.floorTiles.length,
+      floorResidentPerBand: floor,
+      visibleTiles: tiles.length,
+      visiblePerBand: visible,
+      canvas: [this.canvas.width, this.canvas.height],
+      destroyed: this.destroyed,
+    };
   }
 
   // ---- public API ---------------------------------------------------------
@@ -1653,6 +1719,10 @@ export class FitsViewer {
     if (this.pointerScheduled) cancelAnimationFrame(this.pointerRaf);
     if (this.idleTimerId !== 0) clearTimeout(this.idleTimerId);
     this.detachHandlers();
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+    this.unregisterGauge?.();
+    this.unregisterGauge = null;
     for (const m of this.bandManagers) m.destroy();
     this.clearColormapTexture();
     this.overlay.destroy(); // marker program, VAO, instance + quad buffers

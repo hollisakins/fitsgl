@@ -29,6 +29,10 @@ export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate(): void;
   onmessage: ((ev: { data: unknown }) => void) | null;
+  /** Fault hooks (script load failure, uncaught worker error, undeserializable
+   *  reply). Optional so test fakes need not model them. */
+  onerror?: ((ev: unknown) => void) | null;
+  onmessageerror?: ((ev: unknown) => void) | null;
 }
 
 /** The subset of a worker global scope (`self`) this library uses. */

@@ -214,3 +214,14 @@ export type {
 // render a field picker; `fitsgl index` (the producer CLI) emits it.
 export { validateCollection, loadCollection, COLLECTION_SCHEMA_VERSION } from './collection.js';
 export type { Collection, CollectionField } from './collection.js';
+
+// Pipeline diagnostics: a point-in-time picture of what the tile pipeline is
+// waiting on (per-stage pending ops + ages, live viewer/cache gauges, recent
+// error events). Read-only; for "the viewer is stuck" reports and stall watchdogs.
+export { diagnosticsSnapshot, noteDiagEvent } from './diagnostics.js';
+export type {
+  DiagnosticsSnapshot,
+  DiagPendingOp,
+  DiagStageStats,
+  DiagEvent,
+} from './diagnostics.js';

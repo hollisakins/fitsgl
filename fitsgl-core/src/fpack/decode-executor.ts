@@ -11,6 +11,7 @@
 
 import { FpackFile, type TileDecodeParams } from './fpack-file.js';
 import type { WorkerLike, WorkerReply } from './worker-protocol.js';
+import { noteDiagEvent, registerDiagGauge } from '../diagnostics.js';
 
 export interface DecodeExecutor {
   /** Decode a tile's compressed bytes to a Float32Array. */
@@ -28,6 +29,8 @@ export const inlineDecoder: DecodeExecutor = {
 interface Pending {
   resolve: (value: Float32Array) => void;
   reject: (reason: Error) => void;
+  /** Index of the worker the job was routed to (diagnostics). */
+  worker: number;
 }
 
 /**
@@ -41,14 +44,39 @@ export class WorkerPoolDecoder implements DecodeExecutor {
   private nextId = 1;
   private cursor = 0;
   private closed = false;
+  /** Per-worker fault counts (diagnostics: a faulted worker never replies). */
+  private readonly faults: number[] = [];
+  private readonly unregisterGauge: () => void;
 
   constructor(size: number, factory: () => WorkerLike) {
     const n = Math.max(1, Math.floor(size));
     for (let i = 0; i < n; i++) {
       const w = factory();
       w.onmessage = (ev: { data: unknown }): void => this.onReply(ev.data as WorkerReply);
+      // Observe-only: record worker faults. A worker whose script failed to load
+      // or that died never replies, so its routed jobs stay pending forever —
+      // without this the only symptom is tiles that silently never appear.
+      const idx = i;
+      this.faults.push(0);
+      const fault = (kind: string) => (ev: unknown): void => {
+        this.faults[idx]!++;
+        const msg = (ev as { message?: unknown } | null)?.message;
+        noteDiagEvent(kind, `decode worker ${idx}${typeof msg === 'string' ? `: ${msg}` : ''}`);
+      };
+      w.onerror = fault('worker-error');
+      w.onmessageerror = fault('worker-messageerror');
       this.workers.push(w);
     }
+    this.unregisterGauge = registerDiagGauge('decode-pool', () => {
+      const pendingPerWorker = this.workers.map(() => 0);
+      for (const p of this.pending.values()) pendingPerWorker[p.worker]!++;
+      return {
+        workers: this.workers.length,
+        closed: this.closed,
+        pendingPerWorker,
+        faultsPerWorker: this.faults.slice(),
+      };
+    });
   }
 
   /** Number of workers in the pool (diagnostics/tests). */
@@ -59,9 +87,10 @@ export class WorkerPoolDecoder implements DecodeExecutor {
   decode(bytes: Uint8Array, params: TileDecodeParams): Promise<Float32Array> {
     if (this.closed) return Promise.reject(new Error('WorkerPoolDecoder: decode after close()'));
     const id = this.nextId++;
-    const worker = this.workers[this.cursor++ % this.workers.length]!;
+    const workerIndex = this.cursor++ % this.workers.length;
+    const worker = this.workers[workerIndex]!;
     return new Promise<Float32Array>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, worker: workerIndex });
       // Clone the compressed bytes (structured clone); do NOT transfer — the
       // disk write-through may still reference `bytes`. The decoded result buffer
       // is transferred back by the worker.
@@ -80,6 +109,10 @@ export class WorkerPoolDecoder implements DecodeExecutor {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.unregisterGauge();
+    if (this.pending.size > 0) {
+      noteDiagEvent('decode-pool-closed', `${this.pending.size} decode(s) still pending`);
+    }
     for (const w of this.workers) {
       try {
         w.postMessage({ type: 'close' });
@@ -88,6 +121,8 @@ export class WorkerPoolDecoder implements DecodeExecutor {
       }
       w.terminate();
       w.onmessage = null;
+      w.onerror = null;
+      w.onmessageerror = null;
     }
     for (const p of this.pending.values()) p.reject(new Error('WorkerPoolDecoder closed'));
     this.pending.clear();

@@ -12,6 +12,7 @@
     "build": "vite build",
     "build-vendor": "npm run build && node scripts/write-build-info.mjs",
     "preview": "vite preview",
+    "stress": "node scripts/stress.mjs",
     "pretypecheck": "npm run build-lib",
     "typecheck": "tsc --noEmit"
   },
@@ -23,6 +24,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "puppeteer-core": "^26.1.0",
     "typescript": "^5.6.3",
     "vite": "^5.4.10"
   }

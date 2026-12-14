@@ -20,6 +20,7 @@ import type { Manifest } from '../manifest.js';
 import { isAbortError, type TilePyramid } from '../fpack/tile-source.js';
 import type { WorldBounds } from './camera.js';
 import { createTileTexture } from './gl-util.js';
+import { noteDiagEvent, registerDiagGauge } from '../diagnostics.js';
 
 /** fpack-internal tile edge, in level pixels (every pyramid level uses 256). */
 export const TILE_SIZE = 256;
@@ -568,6 +569,7 @@ export class TileManager {
    * the floor grows on a larger display.
    */
   budget: number;
+  private readonly unregisterGauge: () => void;
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
@@ -577,6 +579,26 @@ export class TileManager {
     private readonly onTileLoaded: () => void,
   ) {
     this.budget = budget;
+    this.unregisterGauge = registerDiagGauge('tile-manager', () => {
+      let aborted = 0;
+      for (const f of this.fetches.values()) if (f.controller.signal.aborted) aborted++;
+      return {
+        textures: this.textures.size,
+        budget: this.budget,
+        // Keys owned by a request: fetching, awaiting upload, or aborted-unsettled.
+        inflight: this.inflight.size,
+        fetching: this.fetches.size,
+        // Aborted fetches that have not settled still own their key (no re-request).
+        abortedUnsettled: aborted,
+        pendingUploads: this.pendingUploads.length,
+        frame: this.frame,
+      };
+    });
+  }
+
+  /** Whether a request for the tile is outstanding (fetching or awaiting upload). */
+  isInflight(level: number, tileX: number, tileY: number): boolean {
+    return this.inflight.has(tileKey(level, tileX, tileY));
   }
 
   has(level: number, tileX: number, tileY: number): boolean {
@@ -716,7 +738,15 @@ export class TileManager {
         // A cancelled fetch (pan-away) is expected, not a failure — stay quiet.
         if (this.destroyed) return;
         if (pending.redraw) this.onTileLoaded();
-        if (controller.signal.aborted || isAbortError(err)) return;
+        if (controller.signal.aborted) return;
+        if (isAbortError(err)) {
+          // Aborted, but not by US: this request was de-duplicated onto another
+          // caller's fetch (e.g. the previous source's manager) and inherited its
+          // cancellation. Nothing schedules a redraw for it here.
+          noteDiagEvent('tile-foreign-abort', key);
+          return;
+        }
+        noteDiagEvent('tile-load-failed', `${key} — ${err instanceof Error ? err.message : String(err)}`);
         console.warn(`TileManager: failed to load tile ${key}:`, err);
       });
   }
@@ -814,6 +844,7 @@ export class TileManager {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.unregisterGauge();
     for (const f of this.fetches.values()) f.controller.abort();
     this.fetches.clear();
     for (const t of this.textures.values()) this.gl.deleteTexture(t.texture);
