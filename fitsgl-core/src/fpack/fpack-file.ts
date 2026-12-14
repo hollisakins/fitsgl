@@ -23,6 +23,12 @@ import {
 import { decodeRiceTile } from './decode-rice.js';
 import { decodeGzip2Tile, decodeGzipFallbackTile } from './decode-gzip2.js';
 import { ditherMethodFromZquantiz, NO_DITHER } from './dither.js';
+import { trackDiagOp } from '../diagnostics.js';
+
+/** Short `dir/file` tail of a URL, for diagnostics labels. */
+function urlTail(url: string): string {
+  return url.split('?')[0]!.split('/').slice(-2).join('/');
+}
 
 export type CompressionType = 'RICE_1' | 'GZIP_2';
 
@@ -46,7 +52,14 @@ export async function httpRangeFetch(
   endInclusive: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const resp = await fetch(url, { headers: { Range: `bytes=${start}-${endInclusive}` }, signal });
+  // Two diagnostic stages so a hang is attributable: `http-headers` pending means
+  // the request got no response at all; `http-body` means it stalled mid-download.
+  const label = `${urlTail(url)} ${start}-${endInclusive}`;
+  const resp = await trackDiagOp(
+    'http-headers',
+    label,
+    fetch(url, { headers: { Range: `bytes=${start}-${endInclusive}` }, signal }),
+  );
   if (resp.status === 200) {
     throw new Error(
       `range request for ${url} returned 200, not 206: the server ignored the ` +
@@ -56,7 +69,7 @@ export async function httpRangeFetch(
   if (resp.status !== 206) {
     throw new Error(`range request for ${url} failed: ${resp.status} ${resp.statusText}`);
   }
-  const buf = await resp.arrayBuffer();
+  const buf = await trackDiagOp('http-body', label, resp.arrayBuffer());
   return new Uint8Array(buf);
 }
 

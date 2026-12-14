@@ -20,6 +20,13 @@ export { decodeGzip2Tile, gunzip } from './fpack/decode-gzip2.js';
 export { LRUCache } from './lru.js';
 export { TileEngine } from './fpack/tile-source.js';
 export type { TileEngineOptions } from './fpack/tile-source.js';
+export {
+  FetchScheduler,
+  defaultFetchScheduler,
+  DEFAULT_MAX_CONCURRENT_FETCHES,
+  DEFAULT_FETCH_TIMEOUT_MS,
+} from './fpack/fetch-scheduler.js';
+export type { FetchTicket } from './fpack/fetch-scheduler.js';
 
 // Persistent compressed-tile (disk) cache: interface + pure helpers + the
 // IndexedDB-backed default, plus dynamic sizing/durability.

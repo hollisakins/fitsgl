@@ -37,6 +37,7 @@ import type { FitsViewerCore, FitsViewerHandle } from './index.js';
 // Imported directly (not via ./index.js) to avoid a load-order TDZ — index.tsx
 // re-exports this binding *after* the `./explorer` re-export it pulls in here.
 import { FitsLoadingField } from './loading-field.js';
+import { DiagnosticsPanel, TileLoadingBar } from './diagnostics.js';
 import {
   COLORMAP_NAMES,
   STRETCH_MODES,
@@ -233,6 +234,17 @@ export interface FitsExplorerProps {
   onMarkerClick?: (e: MarkerEvent) => void;
   /** Loading/construction failure (no WebGL2, bad manifest, grid mismatch). */
   onError?: (err: unknown) => void;
+  /**
+   * Show a slim tile-loading progress bar along the top edge while the current
+   * view is still filling in (default true).
+   */
+  loadingBar?: boolean;
+  /**
+   * Show the diagnostics panel — a status chip (bottom-left) that expands into
+   * the tile-pipeline state and offers a copyable report; it opens itself if the
+   * viewer stalls (default false).
+   */
+  diagnostics?: boolean;
   className?: string;
   style?: CSSProperties;
 }
@@ -2243,7 +2255,9 @@ export function FitsExplorer(props: FitsExplorerProps): JSX.Element {
           {state.tool === 'ruler' && <RulerOverlay getViewer={getViewer} store={readout} />}
           <FitsLoadingField active={loading} accent={ACCENT} />
         </FitsViewer>
+        {props.loadingBar !== false && !loading && <TileLoadingBar color={ACCENT} />}
       </div>
+      {props.diagnostics === true && <DiagnosticsPanel />}
 
       <ToolRail
         tool={state.tool}

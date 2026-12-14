@@ -23,6 +23,8 @@ export type { Manifest, LevelInfo, SupertileInfo, SupertileMatch } from './manif
 // High-level tile access (façade) + a custom-fetch hook for hosts.
 export { TilePyramid } from './fpack/tile-source.js';
 export type { TilePyramidOptions } from './fpack/tile-source.js';
+// The tile-fetch queue (concurrency cap + timeout) behind `TilePyramidOptions.fetchScheduler`.
+export { FetchScheduler, defaultFetchScheduler } from './fpack/fetch-scheduler.js';
 // `WorkerLike` is already part of the public surface via
 // `TilePyramidOptions.workerFactory`; exporting the name lets a bundler host
 // type its factory (e.g. a Vite `?worker` constructor) without indexed-access
@@ -214,3 +216,33 @@ export type {
 // render a field picker; `fitsgl index` (the producer CLI) emits it.
 export { validateCollection, loadCollection, COLLECTION_SCHEMA_VERSION } from './collection.js';
 export type { Collection, CollectionField } from './collection.js';
+
+// Pipeline diagnostics: a point-in-time picture of what the tile pipeline is
+// waiting on (per-stage pending ops + ages, live viewer/cache gauges, recent
+// error events). Read-only; for "the viewer is stuck" reports and stall watchdogs.
+export { diagnosticsSnapshot, noteDiagEvent } from './diagnostics.js';
+export type {
+  DiagnosticsSnapshot,
+  DiagPendingOp,
+  DiagStageStats,
+  DiagEvent,
+} from './diagnostics.js';
+// Stall watchdog + view load progress on top of the snapshot (framework-free;
+// the React tier wraps these as `<TileLoadingBar>` / `<DiagnosticsPanel>`).
+export {
+  subscribeDiagnostics,
+  currentDiagnostics,
+  stallReason,
+  tileLoadProgress,
+  buildDiagnosticsReport,
+  setDiagnosticsReportExtra,
+  lastStallReport,
+  clearLastStallReport,
+  diagnosticsStallCount,
+  STALL_MS,
+} from './diagnostics-watch.js';
+export type {
+  DiagnosticsState,
+  DiagnosticsReport,
+  TileLoadProgress,
+} from './diagnostics-watch.js';

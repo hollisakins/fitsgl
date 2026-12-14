@@ -20,6 +20,23 @@ import { tileBlobKey, fingerprintManifest, type BlobStore } from './blob-store.j
 import { openDefaultBlobStore } from './idb-blob-store.js';
 import { type WorkerLike, DEFAULT_CACHE_SIZE } from './worker-protocol.js';
 import { inlineDecoder, WorkerPoolDecoder, type DecodeExecutor } from './decode-executor.js';
+import { trackDiagOp } from '../diagnostics.js';
+import { defaultFetchScheduler, type FetchScheduler, type FetchTicket } from './fetch-scheduler.js';
+
+/** One in-flight tile load, shared by every caller that asked for the tile. */
+interface TileJob {
+  promise: Promise<Float32Array>;
+  /** Cancels the job itself — only effective before its network fetch starts. */
+  controller: AbortController;
+  /** Callers still interested (a caller without a signal never leaves). */
+  waiters: number;
+  /** True once the tile's bytes are being fetched; from then on it always finishes. */
+  networkStarted: boolean;
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+}
 
 /**
  * Whether `e` is an abort (from `AbortSignal`/`fetch` cancellation). Both throw a
@@ -53,6 +70,13 @@ export interface TileEngineOptions {
    * across workers while metadata/fetch/cache stay on the main thread.
    */
   decoder?: DecodeExecutor;
+  /**
+   * The queue + concurrency cap in front of tile fetches. Defaults to one
+   * page-wide scheduler shared by every engine (the cap is a budget against the
+   * tile host, so it should span all bands). Inject a `FetchScheduler` to change
+   * the cap/timeout or to isolate an engine (tests).
+   */
+  fetchScheduler?: FetchScheduler;
 }
 
 export class TileEngine {
@@ -62,13 +86,17 @@ export class TileEngine {
   /** One open `FpackFile` per supertile, keyed by its resolved URL. */
   private readonly files = new Map<string, Promise<FpackFile>>();
   private readonly cache: LRUCache<string, Float32Array>;
-  private readonly inflight = new Map<string, Promise<Float32Array>>();
+  private readonly inflight = new Map<string, TileJob>();
+  /** Queue + concurrency cap in front of the network (page-wide by default). */
+  private readonly scheduler: FetchScheduler;
   /** Persistent compressed-tile (disk) tier, or null when disabled/unavailable. */
   private readonly blobStore: BlobStore | null;
   /** Disk-cache namespace for this pyramid. */
   private readonly fingerprint: string;
   /** Where decode runs (inline on this thread, or a worker pool). */
   private readonly decoder: DecodeExecutor;
+  /** Short band tag (the manifest's directory name) for diagnostics labels. */
+  private readonly tag: string;
 
   private constructor(
     manifestUrl: string,
@@ -78,6 +106,7 @@ export class TileEngine {
     blobStore: BlobStore | null,
     fingerprint: string,
     decoder: DecodeExecutor,
+    scheduler: FetchScheduler,
   ) {
     this.manifestUrl = manifestUrl;
     this.manifest = manifest;
@@ -86,11 +115,13 @@ export class TileEngine {
     this.blobStore = blobStore;
     this.fingerprint = fingerprint;
     this.decoder = decoder;
+    this.scheduler = scheduler;
+    this.tag = manifestUrl.split('?')[0]!.split('/').slice(-2, -1)[0] ?? '';
   }
 
   static async load(manifestUrl: string, options: TileEngineOptions = {}): Promise<TileEngine> {
     const fetchImpl = options.fetchImpl ?? fetch;
-    const manifest = await loadManifest(manifestUrl, fetchImpl);
+    const manifest = await trackDiagOp('manifest', manifestUrl, loadManifest(manifestUrl, fetchImpl));
     const fingerprint = options.fingerprint ?? fingerprintManifest(manifest);
     // undefined → construct the default (IndexedDB if available, else null);
     // an explicit value (including null to disable) is used as given.
@@ -104,6 +135,7 @@ export class TileEngine {
       blobStore,
       fingerprint,
       options.decoder ?? inlineDecoder,
+      options.fetchScheduler ?? defaultFetchScheduler,
     );
   }
 
@@ -148,7 +180,7 @@ export class TileEngine {
     const url = resolveLevelUrl(this.manifestUrl, match.supertile.filename);
     let opened = this.files.get(url);
     if (opened === undefined) {
-      opened = FpackFile.open(url, this.rangeFetch);
+      opened = trackDiagOp('file-open', url.split('/').slice(-2).join('/'), FpackFile.open(url, this.rangeFetch));
       this.files.set(url, opened);
       // If opening fails, drop the cached rejected promise so a retry can re-open.
       opened.catch(() => this.files.delete(url));
@@ -157,7 +189,21 @@ export class TileEngine {
     return { file, localX: match.localX, localY: match.localY };
   }
 
-  async getTile(
+  /**
+   * Load a tile (RAM cache → disk tier → network), de-duplicating concurrent
+   * requests for the same tile onto one shared job.
+   *
+   * `signal` cancels THIS caller only: its promise rejects with the abort reason
+   * at once, whatever the job is doing. The shared job itself is cancelled only
+   * when every caller has aborted AND its network fetch has not started — i.e.
+   * while it is still waiting in the fetch queue, where dropping it costs
+   * nothing. A fetch already on the wire always finishes, decodes, and lands in
+   * the caches (tiles are small; resetting the stream saves little and a flood
+   * of resets gets the client throttled by the CDN — see `fetch-scheduler.ts`),
+   * so a pan-back finds the tile ready. A caller that joins a job never inherits
+   * another caller's cancellation.
+   */
+  getTile(
     level: number,
     tileX: number,
     tileY: number,
@@ -165,33 +211,89 @@ export class TileEngine {
   ): Promise<Float32Array> {
     const key = `${level}/${tileX}/${tileY}`;
     const cached = this.cache.get(key);
-    if (cached !== undefined) return cached; // cache hit is instant; signal moot
-    const pending = this.inflight.get(key);
-    // A deduped in-flight request shares the original caller's fetch (and its
-    // abort fate); the new caller's signal is intentionally not rewired onto it.
-    if (pending !== undefined) return pending;
+    if (cached !== undefined) return Promise.resolve(cached); // instant; signal moot
+    if (signal?.aborted) return Promise.reject(abortReason(signal));
 
-    const promise = (async () => {
-      // Resolve which supertile holds this global tile and its file-local coords;
-      // every fpack read below is in the supertile's own grid.
-      const { file, localX, localY } = await this.fileForTile(level, tileX, tileY);
-      // Decode params come from the (cached) tile index; the compressed bytes come
-      // from the disk tier when present, else the network. One decode path, fed by
-      // {disk | network} — bit-identical either way.
-      const params = await file.tileDecodeParams(localX, localY);
-      const bytes = await this.compressedBytes(file, level, tileX, tileY, localX, localY, signal);
-      // Cancelled mid-fetch? Don't spend a decode-pool slot on an abandoned tile.
-      signal?.throwIfAborted();
-      const tile = await this.decoder.decode(bytes, params);
-      this.cache.set(key, tile);
-      return tile;
-    })();
-    this.inflight.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      this.inflight.delete(key);
+    let job = this.inflight.get(key);
+    if (job === undefined) {
+      const created: TileJob = {
+        controller: new AbortController(),
+        waiters: 0,
+        networkStarted: false,
+        promise: undefined as unknown as Promise<Float32Array>,
+      };
+      // Take the place in the fetch queue NOW (synchronously), so every tile the
+      // renderer requests in one frame shares a batch in its centre-out order.
+      const ticket = this.scheduler.ticket();
+      const label = `${this.tag}:${key}`;
+      created.promise = this.loadTile(created, key, label, level, tileX, tileY, ticket);
+      // The whole-tile op: while it is pending the de-dup map pins this key, so a
+      // hang in any stage surfaces here as a long-lived `tile` op.
+      trackDiagOp('tile', label, created.promise)
+        .finally(() => {
+          if (this.inflight.get(key) === created) this.inflight.delete(key);
+        })
+        .catch(() => undefined);
+      this.inflight.set(key, created);
+      job = created;
     }
+
+    const shared = job;
+    shared.waiters++;
+    if (signal === undefined) return shared.promise; // a permanent waiter
+    return new Promise<Float32Array>((resolve, reject) => {
+      const onAbort = (): void => {
+        shared.waiters--;
+        // Last interested caller gone and nothing on the wire yet: drop the job
+        // (out of the fetch queue) and forget it immediately, so a later request
+        // starts fresh instead of joining a doomed promise.
+        if (shared.waiters === 0 && !shared.networkStarted) {
+          if (this.inflight.get(key) === shared) this.inflight.delete(key);
+          shared.controller.abort(abortReason(signal));
+        }
+        reject(abortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      shared.promise.then(
+        (tile) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(tile);
+        },
+        (e: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(e);
+        },
+      );
+    });
+  }
+
+  /** The shared load job behind `getTile` (one per in-flight tile key). */
+  private async loadTile(
+    job: TileJob,
+    key: string,
+    label: string,
+    level: number,
+    tileX: number,
+    tileY: number,
+    ticket: FetchTicket,
+  ): Promise<Float32Array> {
+    const signal = job.controller.signal;
+    // Resolve which supertile holds this global tile and its file-local coords;
+    // every fpack read below is in the supertile's own grid.
+    const { file, localX, localY } = await this.fileForTile(level, tileX, tileY);
+    // Decode params come from the (cached) tile index; the compressed bytes come
+    // from the disk tier when present, else the network. One decode path, fed by
+    // {disk | network} — bit-identical either way.
+    const params = await trackDiagOp('tile-index', label, file.tileDecodeParams(localX, localY));
+    const { bytes, fromNetwork } = await this.compressedBytes(
+      job, file, level, tileX, tileY, localX, localY, label, ticket,
+    );
+    // Abandoned while reading the disk tier? Don't spend a decode-pool slot on it.
+    // Bytes that cost a network round trip are always decoded + cached instead.
+    if (!fromNetwork) signal.throwIfAborted();
+    const tile = await trackDiagOp('decode', label, this.decoder.decode(bytes, params));
+    this.cache.set(key, tile);
+    return tile;
   }
 
   /**
@@ -213,28 +315,38 @@ export class TileEngine {
    * fetch so a flaky/disabled store never breaks tile loading.
    */
   private async compressedBytes(
+    job: TileJob,
     file: FpackFile,
     level: number,
     tileX: number,
     tileY: number,
     localX: number,
     localY: number,
-    signal?: AbortSignal,
-  ): Promise<Uint8Array> {
+    label: string,
+    ticket: FetchTicket,
+  ): Promise<{ bytes: Uint8Array; fromNetwork: boolean }> {
+    // The network leg goes through the fetch scheduler: it waits for a slot
+    // (droppable for free while waiting, via the job's signal), then runs to
+    // completion under the scheduler's own timeout signal.
+    const net = (): Promise<Uint8Array> =>
+      this.scheduler.run(ticket, job.controller.signal, label, (fetchSignal) => {
+        job.networkStarted = true;
+        return trackDiagOp('net-fetch', label, file.fetchCompressedTile(localX, localY, fetchSignal));
+      });
     // The blob-cache key is the GLOBAL (level, x, y) so it is stable across
     // supertile layouts; the fetch is in the file's LOCAL coords.
-    if (this.blobStore === null) return file.fetchCompressedTile(localX, localY, signal);
+    if (this.blobStore === null) return { bytes: await net(), fromNetwork: true };
     const blobKey = tileBlobKey(this.fingerprint, level, tileX, tileY);
     try {
-      const hit = await this.blobStore.get(blobKey);
-      if (hit !== undefined) return hit;
+      const hit = await trackDiagOp('disk-get', label, this.blobStore.get(blobKey));
+      if (hit !== undefined) return { bytes: hit, fromNetwork: false };
     } catch {
       // disk read failed — fall through to the network
     }
-    const fetched = await file.fetchCompressedTile(localX, localY, signal);
+    const fetched = await net();
     // Fire-and-forget write-through; never let a cache write fail a tile load.
-    this.blobStore.put(blobKey, fetched).catch(() => undefined);
-    return fetched;
+    trackDiagOp('disk-put', label, this.blobStore.put(blobKey, fetched)).catch(() => undefined);
+    return { bytes: fetched, fromNetwork: true };
   }
 
   /**

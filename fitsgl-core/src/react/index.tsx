@@ -563,6 +563,17 @@ export { Knob, TrilogyControls, TrilogyWeightMatrix, ensureExplorerStyles } from
 // host can drop it in too.
 export { FitsLoadingField } from './loading-field.js';
 export type { FitsLoadingFieldProps, FitsLoadingFieldHandle } from './loading-field.js';
+// Tile-loading feedback + pipeline diagnostics. `<FitsExplorer>` shows the bar by
+// default and the panel with `diagnostics`; a bare-`<FitsViewer>` host can place
+// either anywhere on the page (they read the page-wide flight recorder).
+export {
+  TileLoadingBar,
+  DiagnosticsPanel,
+  DiagnosticsButton,
+  useTileLoadProgress,
+  useDiagnostics,
+} from './diagnostics.js';
+export type { TileLoadingBarProps, DiagnosticsPanelProps } from './diagnostics.js';
 export {
   defaultExplorerState,
   deriveViewerConfig,

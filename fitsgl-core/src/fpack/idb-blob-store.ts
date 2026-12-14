@@ -18,6 +18,7 @@
 import type { BlobStore, DiskEntry } from './blob-store.js';
 import { selectDiskEvictions } from './blob-store.js';
 import { resolveDiskBudget, requestPersistentStorage } from './cache-size.js';
+import { noteDiagEvent, registerDiagGauge, trackDiagOp } from '../diagnostics.js';
 
 const DB_NAME = 'fitsgl-tile-cache';
 const DB_VERSION = 1;
@@ -55,6 +56,7 @@ class IdbBlobStore implements BlobStore {
   private total = 0;
   /** Monotonic recency stamp (seeded above any persisted lastAccess on open). */
   private clock = 0;
+  private unregisterGauge: (() => void) | null = null;
 
   private constructor(
     private readonly db: IDBDatabase,
@@ -62,9 +64,19 @@ class IdbBlobStore implements BlobStore {
   ) {}
 
   static async open(budgetBytes: number): Promise<IdbBlobStore> {
-    const db = await openDb();
+    const db = await trackDiagOp('idb-open', DB_NAME, openDb());
+    // The browser can close the connection under us (storage eviction, a
+    // versionchange from another tab); later transactions then throw and degrade
+    // to network. Record it so a report shows the disk tier went away.
+    db.onclose = (): void => noteDiagEvent('idb-closed', 'connection closed by the browser');
+    db.onversionchange = (): void => noteDiagEvent('idb-versionchange', 'another context is upgrading the DB');
     const store = new IdbBlobStore(db, budgetBytes);
-    await store.loadIndex();
+    await trackDiagOp('idb-index', DB_NAME, store.loadIndex());
+    store.unregisterGauge = registerDiagGauge('disk-cache', () => ({
+      entries: store.meta.size,
+      bytes: store.total,
+      budgetBytes: store.budgetBytes,
+    }));
     return store;
   }
 
@@ -99,7 +111,8 @@ class IdbBlobStore implements BlobStore {
       // In-memory recency only: cross-session order is by last write (cheap reads).
       rec.lastAccess = ++this.clock;
       return value instanceof Uint8Array ? value : new Uint8Array(value);
-    } catch {
+    } catch (e) {
+      noteDiagEvent('idb-get-failed', String(e));
       return undefined;
     }
   }
@@ -116,7 +129,8 @@ class IdbBlobStore implements BlobStore {
       this.meta.set(key, rec);
       this.total += rec.size;
       await this.evictToBudget();
-    } catch {
+    } catch (e) {
+      noteDiagEvent('idb-put-failed', String(e));
       // Quota/transaction failure — degrade silently; the tile still loads from net.
     }
   }
@@ -164,6 +178,8 @@ class IdbBlobStore implements BlobStore {
   }
 
   close(): void {
+    this.unregisterGauge?.();
+    this.unregisterGauge = null;
     try {
       this.db.close();
     } catch {
@@ -181,10 +197,19 @@ class IdbBlobStore implements BlobStore {
 export async function openDefaultBlobStore(): Promise<BlobStore | null> {
   if (typeof indexedDB === 'undefined') return null;
   try {
-    await requestPersistentStorage();
-    const budget = await resolveDiskBudget();
+    // Durability is a nice-to-have, so request it WITHOUT waiting. Firefox answers
+    // `persist()` with a permission prompt and leaves the promise pending until
+    // the user responds — awaiting it held the whole viewer on its loading screen
+    // whenever the prompt was ignored or dismissed (reproduced in headless
+    // Firefox). The cache works identically either way; only eviction priority
+    // under storage pressure differs.
+    void trackDiagOp('storage-persist', 'navigator.storage.persist()', requestPersistentStorage());
+    // The remaining startup steps are diagnostic stages too: neither has a
+    // timeout, so one that never settles holds the viewer on its loading screen.
+    const budget = await trackDiagOp('storage-estimate', 'navigator.storage.estimate()', resolveDiskBudget());
     return await IdbBlobStore.open(budget);
-  } catch {
+  } catch (e) {
+    noteDiagEvent('disk-cache-unavailable', String(e));
     return null;
   }
 }
