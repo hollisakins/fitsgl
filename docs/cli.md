@@ -102,7 +102,7 @@ Build a dataset directory from a `fitsgl.toml` (or a whole workspace with `-w`).
 | `-w, --workspace` | — | Build every `[[field]]` in a `fitsgl.workspace.toml`. |
 | `--field NAME` | all | With `-w`: build only this field (by prefix; repeatable). |
 | `-o, --out` | `./dist` | Output root; dataset lands in `<out>/<dataset.name>/`. |
-| `-p, --processes` | auto | Worker processes for level building. |
+| `-p, --processes` | auto | Maximum workers for pyramid building. Auto uses the smaller of the CPU and level counts. |
 | `--no-verify` | off | Skip the per-level read-back check (a second full decode/level). Use for huge mosaics where memory is tight. |
 | `--overwrite` | off | Rebuild every band from scratch (needed after changing a `[build]` knob). |
 | `--no-site` | off | Write data + `fitsgl.json` only; skip the bundled viewer. |
@@ -116,17 +116,38 @@ fitsgl build -o build/ --overwrite
 fitsgl build --site-only          # just refresh index.html + assets/
 ```
 
-**Scratch space on networked filesystems.** While building a band, the full-size
-native mosaic is staged to a `.npy` that every level worker memory-maps; on a
-networked output volume (NFS/Lustre) those strided `mmap` reads are the build's
-dominant I/O cost. Set `FITSGL_SCRATCH` (or rely on `TMPDIR`) to a node-local
-disk and the builder stages that transient there instead — provided it has room.
-It first checks free space (the native array needs ~`4·H·W` bytes, doubled for
-pre-tiled input) and silently falls back to the output volume if scratch is
-unset, too small, or on the same filesystem, so a too-small or RAM-backed
-`/tmp` can never make a build fail. The staged file is removed when the build
-finishes. On HPC schedulers point it at the job's local scratch, e.g.
-`FITSGL_SCRATCH=$TMPDIR fitsgl build` (Slurm) or your node's NVMe mount.
+**Scratch space on networked filesystems.** Point `FITSGL_SCRATCH` at node-local
+disk so that level workers can reread the staged pixels locally. For example,
+on a node with local disk mounted at `/tmp`, run
+`FITSGL_SCRATCH=/tmp fitsgl build --processes 3`. Check the log for
+`staging native array in scratch` and the selected path.
+
+The builder stages one band at a time. Allow four bytes per input pixel,
+counting overlaps once per input file. Gaps and shared-grid padding take no
+scratch space. For 262 cells of 5,000 × 5,000 pixels, the temporary file is
+26.2 GB plus a small NumPy header. The builder checks for 10% headroom
+(about 29 GB free in this example). Output files need separate space.
+
+The builder picks the first existing directory in `FITSGL_SCRATCH`, then
+`TMPDIR`. If neither exists, the chosen directory has insufficient space,
+or it cannot create a private directory there, it stages under the output
+directory. Temporary files are removed on completion or handled failure.
+If local scratch is RAM-backed, budget for the staged data alongside the
+workers. Lower `--processes` to reduce concurrent memory and read demand.
+
+**Parallelism for large fields.** After staging, pre-tiled and shared-grid
+padded bands queue one job per supertile intersecting an input cell. A single
+pool serves all levels. You can set `--processes` above the level count to
+spread the native level across more cores. A single unpadded FITS image
+still runs one job per level. The build log shows the job and worker counts.
+
+Budget memory per worker. With the default 48 × 48 render tiles of 256 × 256
+pixels, one full supertile takes 576 MiB in float32. Verification adds a
+second decoded copy. Allow extra room for compression, temporary arrays,
+Python and the shared input pages. Reducing `[build].supertile_blocks` to
+24 cuts the pixel buffers to one quarter and produces more files. Changing
+this setting requires `--overwrite` to rebuild existing bands. Changing
+`--processes` alone leaves the output layout unchanged.
 
 ### `fitsgl demo`
 

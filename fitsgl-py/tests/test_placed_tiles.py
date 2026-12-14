@@ -12,8 +12,9 @@ import pytest
 from astropy.io import fits
 from astropy.wcs import WCS
 
+import fitsgl.placed_tiles as pt
 from fitsgl.build import _band_cache_valid
-from fitsgl.build_pyramid import StopAndAsk, build_pyramid, estimate_noise
+from fitsgl.build_pyramid import NATIVE_NPY_NAME, StopAndAsk, _downsample, build_pyramid, estimate_noise
 from fitsgl.dataset import grid_hash
 from fitsgl.placed_tiles import GridFrame, plan_grid_frames
 from fitsgl.synthetic import generate_synthetic_mosaic
@@ -46,6 +47,143 @@ def _read_z0(outdir, manifest):
     assert len(z0.supertiles) == 1  # small mosaic + large K -> one supertile
     with fits.open(Path(outdir) / z0.filename) as hdul:
         return np.asarray(hdul[1].data, dtype=np.float32)
+
+
+def test_windowed_reduction_matches_dense_assembly(monkeypatch):
+    """Exercise seams, diagonal neighbours, missing cells and narrow tails."""
+    monkeypatch.setattr(pt, "_WINDOW_EDGE", 24)
+    rng = np.random.default_rng(77)
+    native = np.full((89, 103), np.nan, dtype=np.float32)
+    best = np.full_like(native, np.inf)
+    tiles, arrays = [], []
+    offset = 0
+    for x, y, w, h in [
+        (0, 0, 25, 25), (24, 24, 25, 25), (13, 19, 23, 21),
+        (68, 54, 35, 35), (68, 54, 35, 35), (48, 0, 25, 25),
+    ]:
+        data = rng.standard_normal((h, w)).astype(np.float32)
+        data[len(tiles) % 5::5, ::3] = np.nan  # a winning NaN masks later valid pixels
+        data[1, 1] = -0.0
+        tiles.append(pt.PlacedTile(x, y, x + w, y + h, offset))
+        arrays.append(data.ravel())
+        offset += data.size
+        # Independent reference using the former full-grid distance buffer.
+        dx = np.arange(w, dtype=np.float32) - (w - 1) / 2
+        dy = np.arange(h, dtype=np.float32) - (h - 1) / 2
+        dist = dy[:, None] ** 2 + dx[None, :] ** 2
+        region = np.s_[y:y + h, x:x + w]
+        win = dist < best[region]
+        native[region][win] = data[win]
+        best[region][win] = dist[win]
+
+    pixels = np.concatenate(arrays)
+    pixels.flags.writeable = False
+    assert pt.placed_supertile(pixels, tuple(tiles), 1, 103, 0, 60, 30, 80) is None
+    for factor in (1, 2, 4, 8, 16, 32, 64):
+        expected = _downsample(native, factor)
+        h, w = expected.shape
+        for x in range(0, w, 12):
+            right = min(x + 12, w)
+            sub = pt.placed_supertile(pixels, tuple(tiles), factor, w, x, 0, right, h)
+            reference = expected[:, x:right]
+            if sub is None:
+                assert np.isnan(reference).all()
+            else:
+                # The dither checksum sees even the bit patterns of NaNs.
+                np.testing.assert_array_equal(sub.view("u4"), reference.view("u4"))
+
+
+def test_sparse_scratch_only_stores_input_pixels(tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("FITSGL_SCRATCH", str(scratch))
+    base, hdr, _ = generate_synthetic_mosaic(shape=(256, 256), seed=5)
+    paths, arrays = [], []
+    for i, start in enumerate([0, 20, 224]):
+        data, header = _crop_tile(base, hdr, start, start + 32, start, start + 32)
+        paths.append(tmp_path / f"{i}.fits")
+        fits.PrimaryHDU(data.astype(np.float64), header=header).writeto(paths[-1])
+        arrays.append(data.ravel().astype(np.float32))
+
+    seen = []
+
+    def inspect(message):
+        if message.startswith("building "):
+            (path,) = [p for p in scratch.rglob("*") if p.is_file()]
+            assert path.name == NATIVE_NPY_NAME
+            staged = np.load(path, mmap_mode="r")
+            assert staged.dtype == np.float32
+            np.testing.assert_array_equal(staged, np.concatenate(arrays))
+            assert path.stat().st_size == staged.offset + staged.nbytes
+            seen.append(path)
+
+    build_pyramid(paths, output_dir=tmp_path / "out", on_progress=inspect)
+    assert len(seen) == 1
+    assert list(scratch.iterdir()) == []
+
+
+def test_failed_placement_cleans_private_stage(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setenv("FITSGL_SCRATCH", str(out))
+    existing = out / NATIVE_NPY_NAME
+    existing.write_bytes(b"unrelated file")
+    data, hdr, _ = generate_synthetic_mosaic(shape=(128, 128), seed=5)
+    good, bad = tmp_path / "good.fits", tmp_path / "bad.fits"
+    _write(good, data, hdr)
+    fits.HDUList([fits.PrimaryHDU(data, hdr), fits.ImageHDU(data, hdr)]).writeto(bad)
+    with pytest.raises(StopAndAsk, match="multiple 2D"):
+        build_pyramid([good, bad], output_dir=out)
+    assert list(out.iterdir()) == [existing]
+    assert existing.read_bytes() == b"unrelated file"
+
+
+def test_parallel_supertile_jobs_match_serial(tmp_path):
+    """A later input covers the top left. File order must still be row-major."""
+    base, hdr, _ = generate_synthetic_mosaic(shape=(327, 451), seed=17)
+    base[:128, :128] = np.nan  # occupied block with no data
+    paths = [tmp_path / "a.fits", tmp_path / "b.fits"]
+    a, ha = _crop_tile(base, hdr, 129, 327, 193, 451)
+    b, hb = _crop_tile(base, hdr, 0, 201, 0, 258)
+    _write(paths[0], a + 1, ha)
+    _write(paths[1], b, hb)
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    options = dict(tile_size=64, supertile_blocks=2, stem="band")
+    build_pyramid(paths, serial, processes=1, **options)
+    logs = []
+    m = build_pyramid(paths, parallel, processes=5, on_progress=logs.append, **options)
+    # Four levels, but ten occupied blocks at z0 and four at z1 alone.
+    assert len(m.levels) == 4
+    assert any("16 jobs on 5 worker" in line for line in logs)
+    assert len(m.levels[0].supertiles) == 9
+    assert m.levels[0].filename == "band_z0_2_0.fits.fz"
+    assert sorted(p.name for p in parallel.iterdir()) == sorted(p.name for p in serial.iterdir())
+    for sidecar in ("manifest.json", "header.json"):
+        assert (serial / sidecar).read_bytes() == (parallel / sidecar).read_bytes()
+    for level in m.levels:
+        origins = [(st.tile_origin[1], st.tile_origin[0]) for st in level.supertiles]
+        assert origins == sorted(set(origins))
+        for st in level.supertiles:
+            with fits.open(serial / st.filename) as ref, fits.open(parallel / st.filename) as test:
+                assert ref[1].header == test[1].header
+                np.testing.assert_array_equal(ref[1].data.view("u4"), test[1].data.view("u4"))
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_parallel_job_failure_leaves_no_manifest_or_scratch(tmp_path, monkeypatch, empty):
+    scratch, out = tmp_path / "scratch", tmp_path / "out"
+    scratch.mkdir()
+    monkeypatch.setenv("FITSGL_SCRATCH", str(scratch))
+    data, hdr, _ = generate_synthetic_mosaic(shape=(128, 256), seed=19)
+    if empty:
+        data[:] = np.nan
+    paths = [tmp_path / "left.fits", tmp_path / "right.fits"]
+    for i, path in enumerate(paths):
+        _write(path, *_crop_tile(data, hdr, 0, 128, i * 128, (i + 1) * 128))
+    with pytest.raises(RuntimeError, match="entirely NaN" if empty else "byte budget"):
+        build_pyramid(paths, out, tile_size=128, supertile_blocks=1, processes=2, size_budget_bytes=1)
+    assert not (out / "manifest.json").exists()
+    assert list(scratch.iterdir()) == []
 
 
 def test_pretiled_assembles_and_reconstructs(tmp_path):

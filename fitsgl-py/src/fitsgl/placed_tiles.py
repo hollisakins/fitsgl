@@ -5,9 +5,9 @@ world point (``CRVAL``), and scale matrix (``CD`` or ``CDELT``+``PC``), differin
 only by an **integer** pixel offset (``CRPIX``). It places them onto one virtual
 global pixel grid and resolves overlaps by *nearest tile center* (the interior tile
 wins, so the seam falls on the midline and a tile's noisy edge loses to its
-neighbour's interior). The assembled native array is written as a ``.npy`` memmap
-for the existing pyramid builder, so a pre-tiled dataset flows through the exact
-same supertile/manifest path as a single-FITS one.
+neighbour's interior). Only input pixels are staged, back to back in a
+read-only float32 array. Workers reconstruct bounded native windows on demand.
+Empty space between tiles costs no disk or source reads.
 
 WCS reprojection is explicitly out of scope (roadmap D1): tiles whose grids differ
 (``CTYPE``/``CRVAL``/scale) or whose phase is sub-pixel are rejected (``StopAndAsk``).
@@ -17,11 +17,10 @@ module only refuses to silently mis-assemble mismatched input.
 
 from __future__ import annotations
 
-import os
-import tempfile
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -29,11 +28,9 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 from .build_pyramid import (
-    NATIVE_NPY_NAME,
     StopAndAsk,
-    _choose_npy_dir,
+    _downsample,
     _has_distortion,
-    _read_input,
 )
 
 #: Max |fractional pixel| an inter-tile offset may have and still count as integer
@@ -115,7 +112,7 @@ def _band_footprint(
 ) -> tuple[tuple[float, float], tuple[int, int]]:
     """(ref_crpix, (H, W)) for one band's tiles, placed with ref = max CRPIX.
 
-    Mirrors :func:`assemble_placed_tiles`'s own-extent math so a band's standalone
+    Mirrors :func:`plan_placed_tiles`'s own-extent math so a band's standalone
     footprint can be compared against a shared frame's without building anything.
     """
     crpix = [(float(w.wcs.crpix[0]), float(w.wcs.crpix[1])) for (w, _, _) in geoms]
@@ -145,7 +142,7 @@ def plan_grid_frames(
     paths_per_band = [[Path(p) for p in inputs] for inputs in band_inputs]
     geoms_per_band = [[_tile_geometry(p) for p in paths] for paths in paths_per_band]
     # A band's signature for grouping is its first tile's; a band with mixed
-    # signatures is left to assemble_placed_tiles to reject (it validates each tile).
+    # signatures is left to plan_placed_tiles to reject (it validates each tile).
     sigs = [_grid_signature(geoms[0][0]) for geoms in geoms_per_band]
 
     # All tiles' geoms per signature group, to compute the union footprint.
@@ -181,31 +178,48 @@ def plan_grid_frames(
     return out
 
 
-def assemble_placed_tiles(
+@dataclass(frozen=True)
+class PlacedTile:
+    """Half-open native bounds and float offset in the packed pixel file."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    start: int
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.y1 - self.y0, self.x1 - self.x0
+
+    def intersects(self, x0: int, y0: int, x1: int, y1: int) -> bool:
+        return self.x0 < x1 and self.x1 > x0 and self.y0 < y1 and self.y1 > y0
+
+    def view(self, pixels: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+        """Read a rectangle inside this tile, addressed in native coordinates."""
+        ny, nx = self.shape
+        data = pixels[self.start:self.start + ny * nx].reshape(ny, nx)
+        return data[y0 - self.y0:y1 - self.y0, x0 - self.x0:x1 - self.x0]
+
+    def distance2(self, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+        """Match the original float32 distance calculation in tile-local pixels."""
+        ny, nx = self.shape
+        dx = np.arange(x0 - self.x0, x1 - self.x0, dtype=np.float32) - (nx - 1) / 2
+        dy = np.arange(y0 - self.y0, y1 - self.y0, dtype=np.float32) - (ny - 1) / 2
+        return (dy * dy)[:, None] + (dx * dx)[None, :]
+
+
+def plan_placed_tiles(
     paths: Sequence[str | Path],
-    output_dir: str | Path,
     *,
     frame: GridFrame | None = None,
     on_progress: Callable[[str], None] | None = None,
-) -> tuple[fits.Header, tuple[int, int], Path]:
-    """Place overlapping input tiles onto one virtual global grid.
-
-    Writes the assembled native array as a ``.npy`` memmap and returns
-    ``(global_header, (H, W), native_npy)``, where ``native_npy`` is the actual path
-    written (under ``output_dir``, or node-local scratch when it has room — see
-    :func:`_choose_npy_dir`). Raises ``StopAndAsk`` if the tiles do not share a grid
-    or are sub-pixel-shifted.
-
-    With ``frame`` (a shared :class:`GridFrame`, from :func:`plan_grid_frames`), the
-    tiles are placed onto that frame's reference + extent instead of this band's own
-    — the band is NaN-padded up to the frame so it co-grids with the other bands in
-    its group. Without ``frame`` the band defines its own grid (reference = max
-    CRPIX), the original single-band behaviour.
-    """
+) -> tuple[fits.Header, tuple[int, int], tuple[PlacedTile, ...]]:
+    """Validate the grid and plan placements in input order, using headers only."""
     report = on_progress if on_progress is not None else (lambda _m: None)
     paths = [Path(p) for p in paths]
     if not paths:
-        raise ValueError("assemble_placed_tiles: no input tiles")
+        raise ValueError("plan_placed_tiles: no input tiles")
     report(f"reading {len(paths)} input tiles …")
 
     geoms = [_tile_geometry(p) for p in paths]  # header-only; one tile loaded at a time later
@@ -239,7 +253,8 @@ def assemble_placed_tiles(
         global_header = frame.global_header()
 
     # Integer-phase offsets from CRPIX, relative to the (own or frame) reference.
-    offsets: list[tuple[int, int]] = []
+    placements: list[PlacedTile] = []
+    start = 0
     for p, (wcs, (ny, nx), _hdr) in zip(paths, geoms):
         cx, cy = float(wcs.wcs.crpix[0]), float(wcs.wcs.crpix[1])
         ox_f, oy_f = ref_cx - cx, ref_cy - cy
@@ -254,40 +269,116 @@ def assemble_placed_tiles(
                 f"{p}: tile at offset ({ox}, {oy}) size ({nx}, {ny}) falls outside the "
                 f"{W}×{H} shared grid — the band group's frame is inconsistent."
             )
-        offsets.append((int(ox), int(oy)))
+        placements.append(PlacedTile(ox, oy, ox + nx, oy + ny, start))
+        start += nx * ny
+    return global_header, (H, W), tuple(placements)
 
-    report(f"assembling {H}×{W} grid from {len(paths)} tiles …")
 
-    # `native` plus the `best` owner-distance buffer below are two full-grid float32
-    # arrays; size the scratch decision for both. `_choose_npy_dir` keeps them on the
-    # output volume unless scratch provably has room (so a RAM-backed tmpfs can't
-    # SIGBUS the `w+` memmap), and colocates `best` with `native` automatically.
-    npy_dir = _choose_npy_dir(Path(output_dir), 2 * H * W * 4, report)
-    out_npy = npy_dir / NATIVE_NPY_NAME
-    native = np.lib.format.open_memmap(out_npy, mode="w+", dtype=np.float32, shape=(H, W))
-    native[:] = np.nan
-    best_fd, best_path = tempfile.mkstemp(suffix="_bestdist.npy", dir=npy_dir)
-    os.close(best_fd)
-    try:
-        best = np.lib.format.open_memmap(best_path, mode="w+", dtype=np.float32, shape=(H, W))
-        best[:] = np.inf
-        for p, (ox, oy), (_, (ny, nx), _hdr) in zip(paths, offsets, geoms):
-            data, _ = _read_input(p)  # validated float data, one tile at a time
-            data = np.asarray(data, dtype=np.float32)
-            if data.shape != (ny, nx):
-                raise StopAndAsk(f"{p}: data shape {data.shape} != header {(ny, nx)}")
-            gcx = ox + (nx - 1) / 2.0
-            gcy = oy + (ny - 1) / 2.0
-            dx = (np.arange(nx, dtype=np.float32) + (ox - gcx))[None, :]
-            dy = (np.arange(ny, dtype=np.float32) + (oy - gcy))[:, None]
-            dist = dy * dy + dx * dx  # squared distance to this tile's center
-            sub_native = native[oy : oy + ny, ox : ox + nx]
-            sub_best = best[oy : oy + ny, ox : ox + nx]
-            win = dist < sub_best  # strictly nearer center wins; earlier tile breaks ties
-            sub_native[win] = data[win]
-            sub_best[win] = dist[win]
-        del best
-    finally:
-        Path(best_path).unlink(missing_ok=True)
-    del native  # flush the assembled grid to disk
-    return global_header, (H, W), out_npy
+def _fill_window(
+    out: np.ndarray, x0: int, y0: int, pixels: np.ndarray, tiles: Sequence[PlacedTile]
+) -> None:
+    """Paint intersecting inputs into a NaN-filled native window, in source order."""
+    y1, x1 = y0 + out.shape[0], x0 + out.shape[1]
+    for i, tile in enumerate(tiles):
+        left, top = max(x0, tile.x0), max(y0, tile.y0)
+        right, bottom = min(x1, tile.x1), min(y1, tile.y1)
+        src = tile.view(pixels, left, top, right, bottom)
+        dest = out[top - y0:bottom - y0, left - x0:right - x0]
+
+        # A later tile wins only if strictly closer than EVERY earlier contender
+        # at that pixel. Compare just the overlaps. This handles missing cells,
+        # diagonal seams and exact ties, even when the winning sample is NaN.
+        win = None
+        for earlier in tiles[:i]:
+            if not earlier.intersects(left, top, right, bottom):
+                continue
+            if win is None:
+                win = np.ones(src.shape, dtype=bool)
+            a, b = max(left, earlier.x0), max(top, earlier.y0)
+            c, d = min(right, earlier.x1), min(bottom, earlier.y1)
+            win[b - top:d - top, a - left:c - left] &= (
+                tile.distance2(a, b, c, d) < earlier.distance2(a, b, c, d)
+            )
+        if win is None:
+            dest[:] = src
+        else:
+            np.copyto(dest, src, where=win)
+
+
+@cache
+def _empty_mean() -> np.float32:
+    # The dither seed hashes raw bytes, including the sign bit of a NaN.
+    # Match the platform's nanmean(0/0) for blocks skipped as empty sky.
+    return _downsample(np.full((2, 4), np.nan, dtype=np.float32), 2)[0, 0]
+
+
+def _reduce_window(
+    dest: np.ndarray, x: int, y: int, pixels: np.ndarray, hits: Sequence[PlacedTile],
+    factor: int, level_width: int,
+) -> None:
+    """Fill a coarse window at level coordinates (x, y) from native pixels."""
+    # Trim empty margins to whole reduction blocks.
+    left = max(x, min(t.x0 for t in hits) // factor)
+    top = max(y, min(t.y0 for t in hits) // factor)
+    right = min(x + dest.shape[1], (max(t.x1 for t in hits) + factor - 1) // factor)
+    bottom = min(y + dest.shape[0], (max(t.y1 for t in hits) + factor - 1) // factor)
+    dest = dest[top - y:bottom - y, left - x:right - x]
+
+    # With one output column NumPy can collapse the reduction axes,
+    # changing float32 rounding. Keep a dummy column for narrow tails
+    # of wider levels so nanmean follows the full-level reduction order.
+    width = max(dest.shape[1], min(2, level_width))
+    x0, y0 = left * factor, top * factor
+    x1, y1 = x0 + width * factor, bottom * factor
+    tile = hits[0]
+    if (len(hits) == 1 and tile.x0 <= x0 and tile.y0 <= y0
+            and tile.x1 >= x1 and tile.y1 >= y1):
+        # Interior of one cell. Reduce directly from the read-only map.
+        window = tile.view(pixels, x0, y0, x1, y1)
+    else:
+        window = np.full((y1 - y0, x1 - x0), np.nan, dtype=np.float32)
+        _fill_window(window[:, :dest.shape[1] * factor], x0, y0, pixels, hits)
+    dest[:] = _downsample(window, factor)[:, :dest.shape[1]]
+
+
+# Limit native assembly and nanmean temporaries independently of the grid size.
+_WINDOW_EDGE = 2048
+
+
+def placed_supertile(
+    pixels: np.ndarray,
+    placements: tuple[PlacedTile, ...],
+    factor: int,
+    level_width: int,
+    x0: int, y0: int, x1: int, y1: int,
+) -> np.ndarray | None:
+    """Reduce directly from native samples into one output rectangle.
+
+    Bounds are level pixels. Window edges align with complete reduction blocks,
+    so a block spanning multiple inputs is resolved before it is averaged.
+    """
+    tiles = [
+        t for t in placements
+        if t.intersects(x0 * factor, y0 * factor, x1 * factor, y1 * factor)
+    ]
+    if not tiles:
+        return None
+    fill = np.nan if factor == 1 else _empty_mean()
+    out = np.full((y1 - y0, x1 - x0), fill, dtype=np.float32)
+    step = max(2, _WINDOW_EDGE // factor)
+    for y in range(y0, y1, step):
+        bottom = min(y + step, y1)
+        row = [t for t in tiles if t.y0 < bottom * factor and t.y1 > y * factor]
+        if not row:
+            continue
+        for x in range(x0, x1, step):
+            right = min(x + step, x1)
+            hits = [t for t in row if t.x0 < right * factor and t.x1 > x * factor]
+            if not hits:
+                continue
+            dest = out[y - y0:bottom - y0, x - x0:right - x0]
+            if factor == 1:
+                _fill_window(dest, x, y, pixels, hits)
+            else:
+                _reduce_window(dest, x, y, pixels, hits, factor, level_width)
+    return out
