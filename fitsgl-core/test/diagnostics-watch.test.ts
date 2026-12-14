@@ -65,6 +65,14 @@ describe('stallReason', () => {
     expect(reason).not.toContain('tile×');
   });
 
+  it('is not a stall while other operations keep completing', async () => {
+    void trackDiagOp('tile', 'slow', new Promise(() => {}));
+    await sleep(15);
+    const snap = diagnosticsSnapshot(5);
+    expect(stallReason(snap, 1)).toBeNull(); // something finished 1 ms ago
+    expect(stallReason(snap, 6)).toContain('tile×1'); // nothing for longer than the threshold
+  });
+
   it('does not treat background stages as a stall', async () => {
     void trackDiagOp('storage-persist', 'persist', new Promise(() => {}));
     void trackDiagOp('disk-put', 'x', new Promise(() => {}));

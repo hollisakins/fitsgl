@@ -51,7 +51,7 @@ page.on('pageerror', (e) => console.log('[pageerror]', e.message));
 function summarize(report, stalled) {
   const snap = report.snapshot;
   console.log(stalled ? `\nSTALLED: ${report.reason}` : '\nno stall');
-  console.log(report.stressLog[0] ?? '');
+  console.log(report.extra?.stressLog?.[0] ?? '');
   console.table(snap.stages);
   if (snap.stalled.length > 0) console.table(snap.stalled.slice(0, 20));
   const notable = snap.events.filter((e) => !e.kind.startsWith('stress') && e.kind !== 'visibility');

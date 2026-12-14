@@ -93,15 +93,36 @@ export function tileLoadProgress(snap: DiagnosticsSnapshot): TileLoadProgress | 
   return { loaded, needed, fraction: needed === 0 ? 1 : loaded / needed, loading: missing > 0 };
 }
 
-/** Why the viewer counts as stalled right now, or null when healthy. */
-export function stallReason(snap: DiagnosticsSnapshot): string | null {
+/**
+ * How many foreground operations have finished (any outcome) so far. The poll
+ * compares this between samples to tell "slow but progressing" from "stuck".
+ */
+export function completedOps(snap: DiagnosticsSnapshot): number {
+  let n = 0;
+  for (const [stage, s] of Object.entries(snap.stages)) {
+    if (!BACKGROUND_STAGES.has(stage)) n += s.ok + s.failed + s.aborted;
+  }
+  return n;
+}
+
+/**
+ * Why the viewer counts as stalled right now, or null when healthy.
+ *
+ * `msSinceProgress` is how long it has been since any foreground operation
+ * completed (the poll supplies it; omit it to judge the snapshot alone). Ops
+ * pending past the threshold are a stall only when NOTHING has completed for
+ * that long too — a cold CDN or a deep fetch queue makes individual tiles slow
+ * while the pipeline as a whole keeps delivering, and that is not a stall.
+ */
+export function stallReason(snap: DiagnosticsSnapshot, msSinceProgress: number = Infinity): string | null {
   const reasons: string[] = [];
+  const progressing = msSinceProgress < snap.stallMs;
   // `tile` wraps the per-stage ops; name the specific foreground stage when
   // there is one.
   const foreground = snap.stalled.filter((o) => !BACKGROUND_STAGES.has(o.stage));
   const specific = foreground.filter((o) => o.stage !== 'tile');
   const listed = specific.length > 0 ? specific : foreground;
-  if (listed.length > 0) {
+  if (listed.length > 0 && !progressing) {
     const byStage = new Map<string, number>();
     for (const o of listed) byStage.set(o.stage, (byStage.get(o.stage) ?? 0) + 1);
     const oldest = listed[0]!;
@@ -201,9 +222,21 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let current: DiagnosticsState | null = null;
 let stallCount = 0;
 
+let lastCompleted = -1;
+let lastProgressAt = 0;
+
 function sample(): DiagnosticsState {
   const snapshot = diagnosticsSnapshot(STALL_MS);
-  return { snapshot, stall: stallReason(snapshot), progress: tileLoadProgress(snapshot) };
+  const completed = completedOps(snapshot);
+  if (completed !== lastCompleted) {
+    lastCompleted = completed;
+    lastProgressAt = snapshot.uptimeMs;
+  }
+  return {
+    snapshot,
+    stall: stallReason(snapshot, snapshot.uptimeMs - lastProgressAt),
+    progress: tileLoadProgress(snapshot),
+  };
 }
 
 function tick(): void {
