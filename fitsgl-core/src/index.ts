@@ -23,6 +23,8 @@ export type { Manifest, LevelInfo, SupertileInfo, SupertileMatch } from './manif
 // High-level tile access (façade) + a custom-fetch hook for hosts.
 export { TilePyramid } from './fpack/tile-source.js';
 export type { TilePyramidOptions } from './fpack/tile-source.js';
+// The tile-fetch queue (concurrency cap + timeout) behind `TilePyramidOptions.fetchScheduler`.
+export { FetchScheduler } from './fpack/fetch-scheduler.js';
 // `WorkerLike` is already part of the public surface via
 // `TilePyramidOptions.workerFactory`; exporting the name lets a bundler host
 // type its factory (e.g. a Vite `?worker` constructor) without indexed-access

@@ -348,12 +348,18 @@ function renderPanel(): void {
 
   const chip = document.createElement('div');
   chip.style.cssText = 'padding:4px 9px;cursor:pointer;white-space:nowrap';
-  const dot = stalled ? '#ff5d5d' : snap.pendingTotal > 0 ? '#ffc94d' : '#5fd17a';
+  // Count what the view is actually waiting on (not background housekeeping,
+  // and not the `tile` wrapper that double-counts its own stages).
+  const waiting = Object.entries(snap.stages).reduce(
+    (n, [stage, st]) => (BACKGROUND_STAGES.has(stage) || stage !== 'tile' ? n : n + st.pending),
+    0,
+  );
+  const dot = stalled ? '#ff5d5d' : waiting > 0 ? '#ffc94d' : '#5fd17a';
   chip.innerHTML = `<span style="color:${dot}">●</span> `;
   chip.append(
     stalled
       ? 'STALLED — click for details'
-      : `diag · ${snap.pendingTotal} pending${stressRunning ? ' · stress running' : ''}`,
+      : `diag · ${waiting === 0 ? 'idle' : `${waiting} tile${waiting === 1 ? '' : 's'} loading`}${stressRunning ? ' · stress running' : ''}`,
   );
   chip.addEventListener('click', () => {
     expanded = !expanded;

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { TilePyramid, TileEngine, isAbortError, type TilePyramidOptions } from '../src/fpack/tile-source.js';
 import type { BlobStore } from '../src/fpack/blob-store.js';
 import type { RangeFetcher } from '../src/fpack/fpack-file.js';
+import { FetchScheduler } from '../src/fpack/fetch-scheduler.js';
 import {
   MANIFEST_URL,
   manifestFetch,
@@ -392,11 +393,15 @@ describe('TileEngine — request cancellation (AbortSignal)', () => {
     };
   }
 
-  it('aborts an in-flight tile fetch and rejects with an AbortError', async () => {
+  it('rejects the caller with an AbortError when it aborts mid-fetch', async () => {
+    // The caller is released at once; the fetch itself is left to finish (see
+    // fetch-scheduler.test.ts). A private scheduler keeps this never-settling
+    // fake from holding a slot of the shared page-wide one.
     const engine = await TileEngine.load(MANIFEST_URL, {
       fetchImpl: manifestFetch(),
       rangeFetch: cancellableFetcher(),
       blobStore: null,
+      fetchScheduler: new FetchScheduler(),
     });
     const ac = new AbortController();
     const p = engine.getTile(1, 0, 0, ac.signal);
@@ -405,9 +410,7 @@ describe('TileEngine — request cancellation (AbortSignal)', () => {
     expect(isAbortError(err)).toBe(true);
   });
 
-  it('skips decode when the signal is already aborted (no wasted decode-pool slot)', async () => {
-    // The fixture fetcher ignores the signal, so the bytes resolve; the post-fetch
-    // throwIfAborted check must reject before any decode happens.
+  it('rejects immediately when the signal is already aborted (nothing is fetched or decoded)', async () => {
     const engine = await TileEngine.load(MANIFEST_URL, {
       fetchImpl: manifestFetch(),
       rangeFetch: fixtureRangeFetcher().fetch,
