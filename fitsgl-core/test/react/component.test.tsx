@@ -256,6 +256,39 @@ describe('<FitsViewer> controlled updates', () => {
     await waitFor(() => expect(h.instances[1].setSource).toHaveBeenCalledTimes(1));
   });
 
+  it('recovers after a failed rebuild when the view returns to a valid one', async () => {
+    const twoBands = (band: string): ViewerConfig => ({
+      bands: [
+        { name: 'a', tiles: ['/a.json'] },
+        { name: 'b', tiles: ['/b.json'] },
+      ],
+      view: { mode: 'single', band },
+    });
+    const onReady = vi.fn();
+    const onError = vi.fn();
+    const { rerender } = render(<FitsViewer config={twoBands('a')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(1));
+    // `b` fits no grid family the viewer can be built on: the rebuild's
+    // construction throws after the old viewer was torn down.
+    h.ctl.accepts = false;
+    h.ctl.throwOnConstruct = true;
+    rerender(<FitsViewer config={twoBands('b')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(h.instances[0].destroy).toHaveBeenCalledTimes(1);
+    expect(h.instances).toHaveLength(1);
+    // Back to a valid view: rebuilt over the same pyramids, no reload.
+    h.ctl.throwOnConstruct = false;
+    h.ctl.accepts = true;
+    rerender(<FitsViewer config={twoBands('a')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(2));
+    expect(h.loadViewerSource).toHaveBeenCalledTimes(1);
+    for (const p of h.createdPyramids[0].values()) expect(p.destroy).not.toHaveBeenCalled();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(2));
+    // And the recovered viewer is live for later changes.
+    rerender(<FitsViewer config={twoBands('b')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances[1].setSource).toHaveBeenCalledTimes(1));
+  });
+
   it('reports a refused setSource through onError instead of throwing from the effect', async () => {
     const onError = vi.fn();
     const twoBands = (band: string): ViewerConfig => ({

@@ -516,7 +516,15 @@ const FitsViewerComponent = forwardRef<FitsViewerHandle, FitsViewerProps>(functi
     const viewer = viewerRef.current;
     const pyramids = pyramidsRef.current;
     const prev = appliedRef.current;
-    if (viewer === null || pyramids === null || prev === null) return;
+    if (viewer === null) {
+      // A rebuild for an earlier view failed (reported via onError) and left no
+      // viewer, but the loaded pyramids are still ours: retry the rebuild for
+      // this view, so switching back to a valid one recovers without a reload.
+      // (`rebuildRef` is null until a load succeeds, and while a reload runs.)
+      if (pyramids !== null) rebuildRef.current?.();
+      return;
+    }
+    if (pyramids === null || prev === null) return;
     const next = props.config;
     const plan = planConfigUpdate(prev, next);
     if (plan.reloadBands) return; // owned by the load effect
