@@ -9,6 +9,9 @@ optionally push the whole site to Cloudflare R2 behind a CDN. The browser fetche
 only the tiles it needs over HTTP range requests and decodes them client-side.
 No tile server, no backend.
 
+**Live demo:** [fitsgl.vercel.app](https://fitsgl.vercel.app), a 21-filter JWST/NIRCam
+mosaic of the Extended Groth Strip served as static files.
+
 ## Install
 
 ```bash
