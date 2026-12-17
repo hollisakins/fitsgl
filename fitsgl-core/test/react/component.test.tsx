@@ -11,19 +11,25 @@ import { createRef, StrictMode } from 'react';
  * plan.test.ts; here we verify lifecycle + prop routing + the imperative handle.
  */
 const h = vi.hoisted(() => {
-  const ctl = { throwOnConstruct: false };
+  const ctl = { throwOnConstruct: false, accepts: true };
   const instances: FakeViewer[] = [];
   const createdPyramids: Array<Map<string, { destroy: ReturnType<typeof vi.fn> }>> = [];
 
   class FakeViewer {
     canvas: unknown;
     source: unknown;
-    options: { onFrame?: (info: unknown) => void; onCursor?: (info: unknown) => void; northUp?: boolean };
+    options: {
+      onFrame?: (info: unknown) => void;
+      onCursor?: (info: unknown) => void;
+      northUp?: boolean;
+      referenceCandidates?: unknown[];
+    };
     setStretch = vi.fn();
     setStretchMode = vi.fn();
     setColormap = vi.fn();
     setChannelStretch = vi.fn();
     setSource = vi.fn();
+    acceptsSource = vi.fn(() => ctl.accepts);
     setNorthUp = vi.fn();
     setMarkers = vi.fn((m: unknown[]) => m.map((_, i) => `id${i}`));
     addMarkers = vi.fn(() => [] as string[]);
@@ -112,6 +118,7 @@ function freshPyramids(): Map<string, { destroy: ReturnType<typeof vi.fn>; getMa
 
 beforeEach(() => {
   h.ctl.throwOnConstruct = false;
+  h.ctl.accepts = true;
   h.instances.length = 0;
   h.createdPyramids.length = 0;
   h.loadViewerSource.mockClear();
@@ -210,6 +217,95 @@ describe('<FitsViewer> controlled updates', () => {
     await waitFor(() => expect(h.instances[0].setSource).toHaveBeenCalledTimes(1));
     expect(h.renderSourceForView).toHaveBeenCalled();
     expect(h.loadViewerSource).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers every loaded band as a reference-grid candidate', async () => {
+    render(<FitsViewer config={rgbCfg()} />);
+    await waitFor(() => expect(h.instances).toHaveLength(1));
+    // One manifest per loaded pyramid (the fake map holds four).
+    expect(h.instances[0].options.referenceCandidates).toHaveLength(4);
+  });
+
+  it('rebuilds the viewer over the SAME pyramids for a source outside its grid family', async () => {
+    const twoBands = (band: string): ViewerConfig => ({
+      bands: [
+        { name: 'a', tiles: ['/a.json'] },
+        { name: 'b', tiles: ['/b.json'] },
+      ],
+      view: { mode: 'single', band },
+    });
+    const onReady = vi.fn();
+    const onError = vi.fn();
+    const { rerender } = render(<FitsViewer config={twoBands('a')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(1));
+    const first = h.instances[0];
+    h.ctl.accepts = false; // `b` is on another grid
+    rerender(<FitsViewer config={twoBands('b')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(2));
+    expect(first.acceptsSource).toHaveBeenCalledTimes(1);
+    expect(first.setSource).not.toHaveBeenCalled();
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    // No reload: one load, and the pyramids it made are still alive.
+    expect(h.loadViewerSource).toHaveBeenCalledTimes(1);
+    for (const p of h.createdPyramids[0].values()) expect(p.destroy).not.toHaveBeenCalled();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(2));
+    expect(onError).not.toHaveBeenCalled();
+    // The rebuilt viewer is the live one: later changes reach it, not the old one.
+    h.ctl.accepts = true;
+    rerender(<FitsViewer config={twoBands('a')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances[1].setSource).toHaveBeenCalledTimes(1));
+  });
+
+  it('recovers after a failed rebuild when the view returns to a valid one', async () => {
+    const twoBands = (band: string): ViewerConfig => ({
+      bands: [
+        { name: 'a', tiles: ['/a.json'] },
+        { name: 'b', tiles: ['/b.json'] },
+      ],
+      view: { mode: 'single', band },
+    });
+    const onReady = vi.fn();
+    const onError = vi.fn();
+    const { rerender } = render(<FitsViewer config={twoBands('a')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(1));
+    // `b` fits no grid family the viewer can be built on: the rebuild's
+    // construction throws after the old viewer was torn down.
+    h.ctl.accepts = false;
+    h.ctl.throwOnConstruct = true;
+    rerender(<FitsViewer config={twoBands('b')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(h.instances[0].destroy).toHaveBeenCalledTimes(1);
+    expect(h.instances).toHaveLength(1);
+    // Back to a valid view: rebuilt over the same pyramids, no reload.
+    h.ctl.throwOnConstruct = false;
+    h.ctl.accepts = true;
+    rerender(<FitsViewer config={twoBands('a')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(2));
+    expect(h.loadViewerSource).toHaveBeenCalledTimes(1);
+    for (const p of h.createdPyramids[0].values()) expect(p.destroy).not.toHaveBeenCalled();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(2));
+    // And the recovered viewer is live for later changes.
+    rerender(<FitsViewer config={twoBands('b')} onReady={onReady} onError={onError} />);
+    await waitFor(() => expect(h.instances[1].setSource).toHaveBeenCalledTimes(1));
+  });
+
+  it('reports a refused setSource through onError instead of throwing from the effect', async () => {
+    const onError = vi.fn();
+    const twoBands = (band: string): ViewerConfig => ({
+      bands: [
+        { name: 'a', tiles: ['/a.json'] },
+        { name: 'b', tiles: ['/b.json'] },
+      ],
+      view: { mode: 'single', band },
+    });
+    const { rerender } = render(<FitsViewer config={twoBands('a')} onError={onError} />);
+    await waitFor(() => expect(h.instances).toHaveLength(1));
+    h.instances[0].setSource.mockImplementation(() => {
+      throw new Error('FitsViewer: a composite mixes at most 8 bands');
+    });
+    rerender(<FitsViewer config={twoBands('b')} onError={onError} />);
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(h.instances).toHaveLength(1); // the viewer survives, unchanged
   });
 
   it('calls setNorthUp when the controlled flag changes', async () => {

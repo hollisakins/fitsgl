@@ -45,7 +45,7 @@ function glslFloat(n: number): string {
 function bandSamplerDispatch(): string {
   let body = '';
   for (let i = 0; i < MAX_BANDS; i++) {
-    body += `  if (idx == ${i}) return texture(u_band[${i}], v_uv).r;\n`;
+    body += `  if (idx == ${i}) return sampleXf(u_band[${i}], u_bandXf[${i}], off);\n`;
   }
   return body;
 }
@@ -89,12 +89,49 @@ uniform float u_bk[MAX_BANDS];       // per-band trilogy softening (k)
 uniform int u_nBands;                // number of participating bands (<= MAX_BANDS)
 uniform vec3 u_weightSum;            // host-precomputed Σ weights per channel
 
+// Per-channel texcoord transform (nested grids), in the channel texture's own
+// texels: the draw's source rect spans xy texels starting at texel zw (see
+// bandTexTransform). Channel 0 is the single band / R, 1 = G, 2 = B, i = band i
+// in multi-band mode. A band on the reference grid gets the identity sentinel
+// (0, 0, 0, 0) and samples v_uv exactly as before; a nested coarser band (2^k
+// pixel scale) maps the reference tile onto the sub-rectangle of its own texture
+// that covers the same sky, so NEAREST picking upsamples it at draw time
+// — the one narrow exception to "no in-browser resampling" (D7), exact because
+// the grids nest (see nestedGridOffset).
+uniform vec4 u_bandXf[MAX_BANDS];
+
 const float LOG_A = ${glslFloat(LOG_SOFTENING)};
 const float ASINH_A = ${glslFloat(ASINH_SOFTENING)};
 const float TEMPERATURE_GAIN = ${glslFloat(TEMPERATURE_GAIN)};
 
 in vec2 v_uv;
 out vec4 outColor;
+
+// Sample one channel's texture through its transform \`xf\` (see u_bandXf); \`off\`
+// reports a point past the band's texture (no data: treated exactly like a NaN
+// pixel, never the edge texel repeated by CLAMP_TO_EDGE).
+//  - Identity (zero extent; every same-grid band): \`texture(tex, v_uv)\`, the
+//    pre-nesting sample, untouched — same-grid rendering is bit-identical.
+//  - Nested: NEAREST by hand, in the band's texel units. \`v_uv\` is clamped to
+//    the source rect first, as CLAMP_TO_EDGE treated it: under MSAA a pixel on a
+//    tile seam is shaded at its centre for BOTH quads, so the quad not holding the
+//    centre sees v_uv slightly past [0, 1] — its own edge, not missing data. The
+//    texel is then floor(v_uv · extent) + offset; the clamped far edge maps to the
+//    texel CONTAINING it (ceil(extent) − 1: an extent ending mid coarse pixel, as
+//    a reference tile trimmed to an odd width does, keeps that pixel). The offset
+//    is an integer and the extent a world size over a power of two, so the floor
+//    resolves texel-boundary ties exactly as a build-time upsampled band's own
+//    NEAREST would. A texel past the texture (a coarse band one pixel short at the
+//    far edge) is off: no data.
+float sampleXf(sampler2D tex, vec4 xf, out bool off) {
+  off = false;
+  if (xf.x == 0.0) return texture(tex, v_uv).r;
+  vec2 t = min(floor(clamp(v_uv, 0.0, 1.0) * xf.xy), ceil(xf.xy) - 1.0);
+  ivec2 i = ivec2(t + xf.zw);
+  ivec2 sz = textureSize(tex, 0);
+  off = any(greaterThanEqual(i, sz)) || any(lessThan(i, ivec2(0)));
+  return texelFetch(tex, clamp(i, ivec2(0), sz - 1), 0).r;
+}
 
 // Stretch transfer on an already-normalized [0,1] value. Mirrors stretch.ts.
 // k is consulted only by trilogy (mode 3); the other modes ignore it.
@@ -144,19 +181,21 @@ vec3 colorAdjust(vec3 c) {
 // Sample band texture \`idx\` from the sampler array via literal-constant indices
 // (see bandSamplerDispatch / GLSL ES 3.00 §4.1.7): a sampler-array subscript must
 // be a constant integral expression, which a loop variable is not.
-float sampleBand(int idx) {
-${bandSamplerDispatch()}  return 0.0;
+float sampleBand(int idx, out bool off) {
+${bandSamplerDispatch()}  off = true;
+  return 0.0;
 }
 
 void main() {
   if (u_mode == 1) {
     // RGB composite (M4). Per-channel NaN -> 0; transparent only if all NaN (D8).
-    float r = texture(u_tile, v_uv).r;
-    float g = texture(u_tileG, v_uv).r;
-    float b = texture(u_tileB, v_uv).r;
-    bool rn = isnan(r);
-    bool gn = isnan(g);
-    bool bn = isnan(b);
+    bool ro, go, bo;
+    float r = sampleXf(u_tile, u_bandXf[0], ro);
+    float g = sampleXf(u_tileG, u_bandXf[1], go);
+    float b = sampleXf(u_tileB, u_bandXf[2], bo);
+    bool rn = isnan(r) || ro;
+    bool gn = isnan(g) || go;
+    bool bn = isnan(b) || bo;
     if (rn && gn && bn) {
       // No data in any channel: opaque background, so it occludes the fallback
       // beneath rather than letting a coarse ancestor bleed through (full alpha,
@@ -204,8 +243,9 @@ void main() {
     int nanCount = 0;
     for (int i = 0; i < MAX_BANDS; i++) {
       if (i >= u_nBands) break;
-      float v = sampleBand(i);
-      if (isnan(v)) { nanCount++; continue; }
+      bool off;
+      float v = sampleBand(i, off);
+      if (isnan(v) || off) { nanCount++; continue; }
       float s = scaleChannel(v, u_bx0[i], u_bx2[i], u_bk[i]);
       num += u_weight[i] * s;
     }
@@ -223,8 +263,9 @@ void main() {
 
   // Single-band. NaN (blank/edge padding) is opaque background — occludes the
   // fallback beneath instead of revealing it (full alpha, not u_opacity).
-  float v = texture(u_tile, v_uv).r;
-  if (isnan(v)) {
+  bool off;
+  float v = sampleXf(u_tile, u_bandXf[0], off);
+  if (isnan(v) || off) {
     outColor = vec4(u_bg, 1.0);
     return;
   }

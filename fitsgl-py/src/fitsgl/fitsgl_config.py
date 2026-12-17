@@ -8,9 +8,15 @@ relative tile URLs + a grid group) plus the producer's default view.
 
 Grid groups are assigned via the advisory ``grid_hash`` (the Python-side grouping
 hint; the authoritative same-grid gate stays the client's structural
-``gridsMatch`` at composite time). Bands need NOT share a grid — only RGB
-compositing does — so a mixed-grid dataset is fine; the build only *warns* when
-the chosen RGB default would span groups (the viewer falls back), never fails.
+``gridsMatch`` at composite time). Grid FAMILIES widen a group to the bands that
+nest into one finest grid across pixel scales (``grid_nest``: same tangent plane,
+``2^k`` scale, aligned pixel corners — the narrow D7 exception), which the client
+composites by upsampling at draw time. ``grid.family`` is emitted only when some
+family spans more than one group, so a single-scale dataset's ``fitsgl.json`` is
+unchanged; a reader without it treats family = group. Bands need NOT share a grid
+— only compositing does — so a mixed-grid dataset is fine; the build only *warns*
+when the chosen RGB default would span families (the viewer falls back), never
+fails.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import warnings
 from pathlib import Path, PurePath
 
 from .dataset import grid_hash
+from .grid_nest import assign_grid_families
 from .manifest import Manifest, read_manifest
 
 #: The FitsglConfig schema major version (matches ``FITSGL_SCHEMA_VERSION`` in TS).
@@ -129,12 +136,18 @@ def build_fitsgl_config(
     band_names = [n for n, _, _ in bands]
     manifests = [read_manifest(Path(p)) for _, _, p in bands]
     groups = assign_grid_groups(manifests, band_names)
+    families = assign_grid_families(manifests, groups)
+    # Emit families only when one spans groups: otherwise family == group and the
+    # file stays byte-identical to a pre-nesting build.
+    emit_families = len(set(families)) < len(set(groups))
 
     band_entries: list[dict] = []
-    for (bname, blabel, mpath), manifest, group in zip(bands, manifests, groups):
+    for (bname, blabel, mpath), manifest, group, family in zip(bands, manifests, groups, families):
         z0 = _z0(manifest, bname)
         ps = z0.pixel_scale_arcsec
         grid: dict = {"group": group}
+        if emit_families:
+            grid["family"] = family
         if isinstance(ps, (int, float)) and ps == ps and ps not in (float("inf"), float("-inf")):
             grid["pixelScaleArcsec"] = float(ps)
         entry: dict = {
@@ -166,19 +179,20 @@ def build_fitsgl_config(
 
 
 def _warn_if_rgb_spans_groups(default_view: dict, band_entries: list[dict]) -> None:
-    """Warn (not fail) when the RGB default's three bands are not co-gridded —
-    the composite can't form and the viewer falls back; the producer should know."""
+    """Warn (not fail) when the RGB default's three bands share no grid family
+    (neither co-gridded nor nested) — the composite can't form and the viewer
+    falls back; the producer should know."""
     if default_view.get("mode") != "rgb":
         return
-    group_of = {b["name"]: b["grid"]["group"] for b in band_entries}
+    group_of = {b["name"]: b["grid"].get("family", b["grid"]["group"]) for b in band_entries}
     roles = {role: default_view.get(role) for role in ("r", "g", "b")}
     groups = {role: group_of.get(name) for role, name in roles.items() if name is not None}
     distinct = set(groups.values())
     if len(distinct) > 1:
         warnings.warn(
-            "fitsgl: the default RGB view spans grid groups "
+            "fitsgl: the default RGB view spans grid families "
             f"({', '.join(f'{role}={roles[role]}(grid {g})' for role, g in groups.items())}) — "
-            "these bands are not co-gridded, so the RGB composite cannot form and the viewer "
+            "these bands are neither co-gridded nor nested, so the RGB composite cannot form and the viewer "
             "will fall back. Choose co-gridded bands for the default RGB, or set a single-band default.",
             stacklevel=2,
         )

@@ -5,6 +5,7 @@ import {
   bandRailModel,
   applyContrast,
   canComposite,
+  compositeGroupOf,
   defaultExplorerState,
   defaultLayoutState,
   defaultViewFromConfig,
@@ -66,6 +67,58 @@ describe('gridGroupOf', () => {
   it('defaults to group 0 when unset', () => {
     expect(gridGroupOf({ name: 'x', tiles: ['/x'] })).toBe(0);
     expect(gridGroupOf(band('y', 2))).toBe(2);
+  });
+});
+
+// A nested family: NIRCam (30 mas, group 0) with MIRI at 60 mas (group 1) that
+// nests into it — one family 0; an unrelated ground-based grid is family 1.
+const NESTED: ExplorerBand[] = [
+  { ...band('f444w', 0), gridFamily: 0 },
+  { ...band('f150w', 0), gridFamily: 0 },
+  { ...band('f770w', 1), gridFamily: 0 },
+  { ...band('subaru_r', 2), gridFamily: 1 },
+];
+
+describe('compositeGroupOf (nesting families)', () => {
+  it('is the family when declared, else the grid group', () => {
+    expect(compositeGroupOf(NESTED[2])).toBe(0);
+    expect(compositeGroupOf(band('y', 2))).toBe(2);
+  });
+  it('lets a nested coarse band join a composite with its fine family', () => {
+    expect(rgbActiveGroup(NESTED, { r: 'f770w', g: 'f444w', b: 'f150w' })).toBe(0);
+    expect(isBandSelectableForRgb(NESTED[2], NESTED, { r: 'f444w', g: 'f444w', b: 'f150w' })).toBe(true);
+    expect(isBandSelectableForRgb(NESTED[3], NESTED, { r: 'f444w', g: 'f444w', b: 'f150w' })).toBe(false);
+    expect(rainbowAction(NESTED, 0).weightBands.sort()).toEqual(['f150w', 'f444w', 'f770w']);
+    // Default triple spans the family, not just the largest co-gridded group.
+    const st = defaultExplorerState(
+      [NESTED[3], { ...band('f770w', 1), gridFamily: 0 }, { ...band('f1800w', 3), gridFamily: 0 }],
+      { mode: 'rgb' },
+    );
+    expect(st.rgb).toEqual({ r: 'f770w', g: 'f1800w', b: 'f1800w' });
+  });
+  it('makes RGB possible when only cross-scale bands could composite', () => {
+    const two = [band('nircam', 0), band('miri', 1)];
+    expect(canComposite(two)).toBe(false);
+    expect(canComposite(two.map((b) => ({ ...b, gridFamily: 0 })))).toBe(true);
+  });
+  it('maps grid.family from the producer config', () => {
+    const cfg: FitsglConfig = {
+      schemaVersion: 1,
+      dataset: {
+        name: 'x',
+        bands: [
+          { name: 'a', tiles: ['/a'], grid: { group: 0, family: 0 } },
+          { name: 'b', tiles: ['/b'], grid: { group: 1, family: 0 } },
+          { name: 'c', tiles: ['/c'], grid: { group: 2 } },
+        ],
+      },
+      defaultView: { mode: 'single', band: 'a' },
+    };
+    expect(explorerBandsFromConfig(cfg).map((b) => [b.gridGroup, b.gridFamily])).toEqual([
+      [0, 0],
+      [1, 0],
+      [2, undefined],
+    ]);
   });
 });
 

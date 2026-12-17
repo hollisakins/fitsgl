@@ -138,7 +138,7 @@ def test_warns_when_rgb_default_spans_grids(tmp_path):
     bands = [_band(tmp_path, "a", 150.0), _band(tmp_path, "b", 200.0), _band(tmp_path, "c", 250.0)]
     dv = default_view_dict(mode="rgb", r="a", g="b", b="c")
     out = tmp_path / "fitsgl.json"
-    with pytest.warns(UserWarning, match="spans grid groups"):
+    with pytest.warns(UserWarning, match="spans grid families"):
         build_fitsgl_config(bands, out, name="set", default_view=dv)
     # It still emits (the viewer falls back); the warning is advisory.
     assert out.is_file()

@@ -22,7 +22,14 @@
  * dataset / catalog format validators.
  */
 
-import { compatibleBands, resolveDatasetBandUrl, type DatasetBand, type DatasetManifest } from './dataset.js';
+import {
+  bandGridSpec,
+  compatibleBands,
+  resolveDatasetBandUrl,
+  type DatasetBand,
+  type DatasetManifest,
+} from './dataset.js';
+import { gridFamilies } from './wcs/grid-match.js';
 import { isColormapName, type ColormapName } from './renderer/colormaps.js';
 import { isStretchMode, MAX_BANDS, type StretchMode } from './renderer/stretch.js';
 
@@ -35,9 +42,13 @@ export interface FitsglBand {
   name: string;
   /** Manifest URL(s); length 1 today (M6 = N). Relative on disk, absolute after load. */
   tiles: string[];
-  /** Grid grouping: bands sharing `group` can be RGB-composited (advisory hint; the
-   *  authoritative gate stays the renderer's `gridsMatch` at composite time). */
-  grid: { group: number; pixelScaleArcsec?: number };
+  /** Grid grouping: bands sharing `group` are co-gridded; bands sharing `family`
+   *  are co-gridded OR nest into one finest grid across pixel scales (`2^k`,
+   *  aligned pixel corners — the narrow D7 exception, upsampled at draw time). A
+   *  composite may mix any bands of one family. `family` is optional (omitted ⇒
+   *  family = group: an old file, or a single-scale dataset). Both are advisory
+   *  hints; the authoritative gate stays the renderer's at composite time. */
+  grid: { group: number; family?: number; pixelScaleArcsec?: number };
   /** Display label; defaults to `name`. */
   label?: string;
   /** Pivot wavelength (microns), when the producer detected the filter — lets the
@@ -183,7 +194,8 @@ function asTrilogyStats(v: unknown, name: string): FitsglBandStats['trilogy'] | 
 /**
  * Structural validation of a parsed `fitsgl.json` (throws). Checks the invariants
  * the loader + viewer rely on: a known `schemaVersion`; ≥1 band with unique names,
- * non-empty length-1 `tiles` (length>1 is M6), an integer `grid.group`; a
+ * non-empty length-1 `tiles` (length>1 is M6), an integer `grid.group` (and
+ * `grid.family`, when present); a
  * `defaultView` whose band references resolve and whose colormap/stretch (when
  * present) are known. Grid *compatibility* of an RGB default is not checked here —
  * that is the renderer's `gridsMatch` at composite time (the build warns).
@@ -233,6 +245,12 @@ export function validateFitsglConfig(raw: unknown): FitsglConfig {
       throw new Error(`fitsgl-config: band "${name}" grid.group must be an integer`);
     }
     const grid: FitsglBand['grid'] = { group: gridRaw.group };
+    if (gridRaw.family !== undefined) {
+      if (typeof gridRaw.family !== 'number' || !Number.isInteger(gridRaw.family)) {
+        throw new Error(`fitsgl-config: band "${name}" grid.family must be an integer`);
+      }
+      grid.family = gridRaw.family;
+    }
     if (gridRaw.pixelScaleArcsec !== undefined) {
       grid.pixelScaleArcsec = asFiniteNum(gridRaw.pixelScaleArcsec, `band "${name}" grid.pixelScaleArcsec`);
     }
@@ -394,7 +412,8 @@ export async function loadFitsglConfig(url: string, fetchImpl: typeof fetch = fe
  * transition bridge until `fitsgl build` emits `fitsgl.json` directly. Band
  * manifest paths are resolved to absolute against `datasetUrl`; grid groups are
  * assigned via the authoritative `gridsMatch` (bucketed by the first earlier band
- * each is grid-compatible with); `default_rgb` becomes the default view.
+ * each is grid-compatible with) and nesting families via `gridFamilies`;
+ * `default_rgb` becomes the default view.
  */
 export function fitsglConfigFromDataset(dataset: DatasetManifest, datasetUrl: string): FitsglConfig {
   const reps: DatasetBand[] = [];
@@ -404,11 +423,17 @@ export function fitsglConfigFromDataset(dataset: DatasetManifest, datasetUrl: st
     reps.push(band);
     return reps.length - 1;
   };
-  const bands: FitsglBand[] = dataset.bands.map((b) => ({
+  const groups = dataset.bands.map(groupOf);
+  const families = gridFamilies(dataset.bands.map(bandGridSpec), groups);
+  // As the producer does: families only when one spans groups.
+  const emitFamilies = new Set(families).size < new Set(groups).size;
+  const bands: FitsglBand[] = dataset.bands.map((b, i) => ({
     name: b.name,
     label: b.name,
     tiles: [resolveDatasetBandUrl(datasetUrl, b.path)],
-    grid: { group: groupOf(b), pixelScaleArcsec: b.pixel_scale_arcsec },
+    grid: emitFamilies
+      ? { group: groups[i]!, family: families[i]!, pixelScaleArcsec: b.pixel_scale_arcsec }
+      : { group: groups[i]!, pixelScaleArcsec: b.pixel_scale_arcsec },
   }));
   const rgb = dataset.default_rgb;
   const defaultView: FitsglDefaultView =

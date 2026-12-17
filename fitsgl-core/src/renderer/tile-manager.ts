@@ -472,6 +472,94 @@ export function fallbackUV(target: WorldRect, ancestor: WorldRect): [number, num
   ];
 }
 
+/**
+ * A reference-grid tile's counterpart in a band whose grid nests `offset` levels
+ * coarser (`nestingOffset`): band level `j` covers exactly the sky of reference
+ * level `j + offset` with the SAME tile indices (both grids tile at 256 px and a
+ * band pixel at level `j` is a reference pixel at level `j + offset`). Reference
+ * levels finer than the band's native resolution (`level < offset`) all fall in
+ * the band's level-0 tile that contains them (`index >> (offset - level)`), drawn
+ * as a sub-rectangle — the per-channel form of `coarserFallback`'s maths.
+ * `offset = 0` is the identity. Pure.
+ */
+export function bandTileFor(level: number, tileX: number, tileY: number, offset: number): TileCoord {
+  if (level >= offset) return { level: level - offset, tileX, tileY };
+  const d = 2 ** (offset - level);
+  return { level: 0, tileX: Math.floor(tileX / d), tileY: Math.floor(tileY / d) };
+}
+
+/**
+ * A band's level geometry re-expressed on the reference world grid: band level
+ * `j` becomes a `LevelGeom` with `z = j + offset`, so `tileWorldRect` /
+ * `worldPixelToTileIndex` give the band tile's footprint and pixel lookup in
+ * reference world pixels. Keyed by the BAND's own level. Pure.
+ */
+export function bandWorldGeoms(bandGeoms: Map<number, LevelGeom>, offset: number): Map<number, LevelGeom> {
+  const out = new Map<number, LevelGeom>();
+  for (const [j, g] of bandGeoms) out.set(j, { ...g, z: j + offset });
+  return out;
+}
+
+/**
+ * Deepest reference level at which every band still has a pyramid level:
+ * `min(refMax, bandMax_i + offset_i)`. The coarsest reference level can lack a
+ * counterpart in a coarser band (its own depth comes from its own size, and the
+ * one-pixel edge tolerance can cost it one level), and a missing level would read
+ * as a permanently absent band — drawn as NaN, not upsampled. Capping the levels
+ * the viewer selects here guarantees every drawn level exists in every band. Pure.
+ */
+export function compositeMaxLevel(
+  refMaxLevel: number,
+  bands: ReadonlyArray<{ maxLevel: number; offset: number }>,
+): number {
+  let m = refMaxLevel;
+  for (const b of bands) m = Math.min(m, b.maxLevel + b.offset);
+  return Math.max(0, m);
+}
+
+/**
+ * A band texture's footprint on the reference grid: its world rect (reference
+ * world pixels) and the world size of one of its texels (`2^z` of its world level
+ * — a power of two, so every quantity derived from it is exact in float32).
+ */
+export interface TextureFrame {
+  rect: WorldRect;
+  texel: number;
+}
+
+/**
+ * Per-channel texture transform for a band drawn on the reference grid, in the
+ * band's own TEXEL units. The tile quad's shared texcoord `v_uv` spans `src` (the
+ * reference tile rect the draw's `u_uv` is defined over); the band's texture is
+ * `tex`. Returns `[ex, ey, ox, oy]`: `src` spans `e` texels starting at texel `o`,
+ * so the shader picks texel `floor(v_uv · e) + o` — NEAREST done by hand, in exact
+ * arithmetic (`e` is a world extent over a power of two, `o` an integer because
+ * tiles align). That makes a nested coarse band resolve even exact texel-boundary
+ * ties the way a build-time upsampled band does: `floor(v_uv·11)` and
+ * `floor(v_uv·22)` differ only by a power-of-two scale. `e` may be fractional (a
+ * reference tile trimmed to an odd fine-pixel width ends mid coarse pixel), and
+ * `o + e` may run past the texture (a coarse band one pixel short at the far
+ * edge) — the shader treats that strip as no data, never edge-clamped.
+ *
+ * When the texture covers `src` exactly (a same-grid band, always) this returns
+ * `IDENTITY_TEX_TRANSFORM` and the shader samples `texture(tex, v_uv)` exactly as
+ * before nesting existed, so same-grid rendering is bit-identical. Pure.
+ */
+export function bandTexTransform(src: WorldRect, tex: TextureFrame): [number, number, number, number] {
+  const r = tex.rect;
+  if (src.x0 === r.x0 && src.y0 === r.y0 && src.x1 === r.x1 && src.y1 === r.y1) {
+    return [...IDENTITY_TEX_TRANSFORM];
+  }
+  const t = tex.texel;
+  return [(src.x1 - src.x0) / t, (src.y1 - src.y0) / t, (src.x0 - r.x0) / t, (src.y0 - r.y0) / t];
+}
+
+/**
+ * The identity per-channel transform (same-grid band, or the NaN stand-in): a
+ * zero extent is the shader's sentinel for "sample `v_uv` directly".
+ */
+export const IDENTITY_TEX_TRANSFORM: readonly [number, number, number, number] = [0, 0, 0, 0];
+
 export interface EvictionEntry {
   key: string;
   lastVisibleFrame: number;
@@ -522,6 +610,14 @@ interface TileTexture {
  * uploads them, tracks visibility for eviction, and dedupes concurrent
  * requests. The selection math above does the deciding; this class does the IO
  * and GL side effects.
+ *
+ * Every public method takes REFERENCE-grid coordinates (the viewer's one tile
+ * grid). A band whose grid nests `levelOffset` levels coarser (`nestingOffset`)
+ * translates them to its own `(level, tileX, tileY)` with `bandTileFor`, so the
+ * viewer drives every band with the same tile selection; textures, in-flight
+ * requests and coverage are keyed by the BAND's own tiles (one coarse tile backs
+ * up to 4^k reference tiles and is fetched + uploaded once). `geoms` are the
+ * band's OWN level geometries. With `levelOffset = 0` the mapping is the identity.
  */
 export class TileManager {
   private readonly textures = new Map<string, TileTexture>();
@@ -570,6 +666,8 @@ export class TileManager {
    */
   budget: number;
   private readonly unregisterGauge: () => void;
+  /** The band's levels on the reference world grid (`bandWorldGeoms`). */
+  private readonly worldGeoms: Map<number, LevelGeom>;
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
@@ -577,8 +675,11 @@ export class TileManager {
     private readonly geoms: Map<number, LevelGeom>,
     budget: number,
     private readonly onTileLoaded: () => void,
+    /** Levels by which this band's grid is coarser than the reference (≥ 0). */
+    readonly levelOffset: number = 0,
   ) {
     this.budget = budget;
+    this.worldGeoms = bandWorldGeoms(geoms, levelOffset);
     this.unregisterGauge = registerDiagGauge('tile-manager', () => {
       let aborted = 0;
       for (const f of this.fetches.values()) if (f.controller.signal.aborted) aborted++;
@@ -596,20 +697,69 @@ export class TileManager {
     });
   }
 
+  /** The band's own level for a reference level (`bandTileFor`). */
+  private bandLevel(level: number): number {
+    return level >= this.levelOffset ? level - this.levelOffset : 0;
+  }
+
+  /** The band's own tile index for a reference tile index at `level`. */
+  private bandIndex(level: number, i: number): number {
+    return level >= this.levelOffset ? i : Math.floor(i / 2 ** (this.levelOffset - level));
+  }
+
+  /** The band-tile cache key backing a reference tile. */
+  keyFor(level: number, tileX: number, tileY: number): string {
+    return tileKey(this.bandLevel(level), this.bandIndex(level, tileX), this.bandIndex(level, tileY));
+  }
+
+  /** The band's own tile backing a reference tile (`bandTileFor`). */
+  bandTile(level: number, tileX: number, tileY: number): TileCoord {
+    return bandTileFor(level, tileX, tileY, this.levelOffset);
+  }
+
+  /**
+   * Footprint on the reference grid of the band TEXTURE that backs a reference
+   * tile — the `tex` argument of `bandTexTransform`. Null when the band has no
+   * such level (never drawn: see `compositeMaxLevel`).
+   */
+  textureFrame(level: number, tileX: number, tileY: number): TextureFrame | null {
+    const bl = this.bandLevel(level);
+    const g = this.worldGeoms.get(bl);
+    if (g === undefined) return null;
+    return {
+      rect: tileWorldRect(g, this.bandIndex(level, tileX), this.bandIndex(level, tileY)),
+      texel: 2 ** g.z,
+    };
+  }
+
+  /** The band's level geometry on the reference world grid, keyed by band level. */
+  worldGeom(bandLevel: number): LevelGeom | undefined {
+    return this.worldGeoms.get(bandLevel);
+  }
+
+  /** Deepest level of the band's own pyramid. */
+  get maxBandLevel(): number {
+    let m = 0;
+    for (const z of this.geoms.keys()) m = Math.max(m, z);
+    return m;
+  }
+
   /** Whether a request for the tile is outstanding (fetching or awaiting upload). */
   isInflight(level: number, tileX: number, tileY: number): boolean {
-    return this.inflight.has(tileKey(level, tileX, tileY));
+    return this.inflight.has(this.keyFor(level, tileX, tileY));
   }
 
   has(level: number, tileX: number, tileY: number): boolean {
-    return this.textures.has(tileKey(level, tileX, tileY));
+    return this.textures.has(this.keyFor(level, tileX, tileY));
   }
 
   /**
    * Whether the tile is PERMANENTLY absent for this band: the level is not in
    * the manifest, the tile is outside the level grid, or no supertile of the
    * band's pyramid covers (tileX, tileY) — a coverage gap in a band that only
-   * partly paves its shared grid (the builder drops all-NaN supertiles).
+   * partly paves its shared grid (the builder drops all-NaN supertiles), or the
+   * far-edge strip a nested coarse band is one pixel short of. Coordinates are
+   * the reference grid's, mapped to the band's own tile first.
    * Distinct from "not yet resident" (`has`): an absent tile will never load —
    * `request` skips it — so composite draw paths treat it as an all-NaN
    * stand-in instead of waiting for it forever (`compositeResidency`). O(1) per
@@ -619,13 +769,16 @@ export class TileManager {
    * were ever probed.
    */
   absent(level: number, tileX: number, tileY: number): boolean {
-    const geom = this.geoms.get(level);
+    const bl = this.bandLevel(level);
+    const bx = this.bandIndex(level, tileX);
+    const by = this.bandIndex(level, tileY);
+    const geom = this.geoms.get(bl);
     if (geom === undefined) return true;
     // Out-of-grid probes are absent by definition — and must not index the
     // bitmap, where (tileY * nTilesX + tileX) would alias another tile's bit.
-    if (tileX < 0 || tileY < 0 || tileX >= geom.nTilesX || tileY >= geom.nTilesY) return true;
-    const bits = this.coverageBitmap(level, geom);
-    const idx = tileY * geom.nTilesX + tileX;
+    if (bx < 0 || by < 0 || bx >= geom.nTilesX || by >= geom.nTilesY) return true;
+    const bits = this.coverageBitmap(bl, geom);
+    const idx = by * geom.nTilesX + bx;
     return ((bits[idx >> 3] ?? 0) & (1 << (idx & 7))) === 0;
   }
 
@@ -657,7 +810,7 @@ export class TileManager {
 
   /** Texture for a tile, marking it visible this frame, or undefined if absent. */
   acquire(level: number, tileX: number, tileY: number): TileTexture | undefined {
-    const entry = this.textures.get(tileKey(level, tileX, tileY));
+    const entry = this.textures.get(this.keyFor(level, tileX, tileY));
     if (entry !== undefined) entry.lastVisibleFrame = this.frame;
     return entry;
   }
@@ -670,7 +823,10 @@ export class TileManager {
    * once per supertile; on failure the key is cleared so a later idle frame can
    * retry. One warmed tile covers the whole level index for its supertile.
    */
-  warmLevel(level: number, tileX: number, tileY: number): void {
+  warmLevel(refLevel: number, refX: number, refY: number): void {
+    const level = this.bandLevel(refLevel);
+    const tileX = this.bandIndex(refLevel, refX);
+    const tileY = this.bandIndex(refLevel, refY);
     const key = tileKey(level, tileX, tileY);
     if (this.warmed.has(key) || this.textures.has(key) || this.inflight.has(key)) return;
     // No supertile covers this tile (a gap in a partly-covered shared grid): nothing
@@ -683,7 +839,10 @@ export class TileManager {
   }
 
   /** Kick off loading a tile if not already resident or in flight. */
-  request(level: number, tileX: number, tileY: number): void {
+  request(refLevel: number, refX: number, refY: number): void {
+    const level = this.bandLevel(refLevel);
+    const tileX = this.bandIndex(refLevel, refX);
+    const tileY = this.bandIndex(refLevel, refY);
     const key = tileKey(level, tileX, tileY);
     if (this.destroyed || this.textures.has(key)) return;
     if (this.inflight.has(key)) {
@@ -769,10 +928,26 @@ export class TileManager {
    *
    * Drop stale queued uploads too. Decoded pixels can still be reused from
    * the RAM cache. Aborted fetches retain ownership until their handlers run.
+   *
+   * `level`, `retain` (`tileKey`s) and `keepLevels` are reference-grid; a nested
+   * band maps them to its own tiles. Several reference levels can share one band
+   * level (every level finer than the band's native maps to its level 0), so a
+   * band level reached from any kept level other than `level` is kept whole.
    */
   cancelExcept(level: number, retain: Set<string>, keepLevels: readonly number[]): void {
+    const shownLevel = this.bandLevel(level);
+    let bandRetain = retain;
+    if (this.levelOffset !== 0) {
+      bandRetain = new Set<string>();
+      for (const key of retain) {
+        const [z, x, y] = key.split('/').map(Number);
+        if (z === level) bandRetain.add(this.keyFor(z!, x!, y!));
+      }
+    }
+    const keepBand = new Set<number>();
+    for (const z of keepLevels) if (z !== level) keepBand.add(this.bandLevel(z));
     const wanted = (key: string, z: number) =>
-      z === level ? retain.has(key) : keepLevels.includes(z);
+      keepBand.has(z) || (z === shownLevel && bandRetain.has(key));
     for (const [key, f] of this.fetches) {
       if (!wanted(key, f.level)) f.controller.abort();
     }

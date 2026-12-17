@@ -58,7 +58,9 @@ testing core changes against live R2 tiles without a deploy).
 - **Four versioned JSON contracts**, each defined in both Python and TS: per-band
   `manifest.json` (v2); `dataset.json` (`DATASET_VERSION=1`, legacy/bridged);
   `fitsgl.json` (`FITSGL_SCHEMA_VERSION=1`, the producer contract the viewer
-  gates on); `collection.json` (`COLLECTION_SCHEMA_VERSION=1`, the multi-field
+  gates on; a band's `grid.group` = co-gridded, optional `grid.family` = nests
+  into one finest grid across scales, emitted only when a family spans groups —
+  absent ⇒ family = group, so old files stay readable); `collection.json` (`COLLECTION_SCHEMA_VERSION=1`, the multi-field
   landing page). Plus `catalog.csv` (`CATALOG_VERSION=1`) and the deploy ledger
   `deploy-manifest.json`. The manifest is a convenience index; the `.fits.fz`
   files are self-describing and authoritative (verify `ZCMPTYPE` from the file,
@@ -66,6 +68,19 @@ testing core changes against live R2 tiles without a deploy).
 - A band input accepts a single path, a list, or a glob. Multiple inputs are
   treated as pre-tiled tiles that must share CTYPE/CRVAL/scale and differ only by
   integer-phase CRPIX, else the build fails (SP8). No reprojection/drizzle (SP7).
+- **Nested pixel scales are a NARROW exception to "composite only identical
+  grids" (D7), not a reopening of SP7/D7.** Bands whose grids nest exactly — same
+  projection and tangent point, pixel scale `2^k` coarser, pixel corners aligned —
+  composite together (e.g. MIRI 60 mas under NIRCam 30 mas). The coarse band is
+  upsampled at draw time under NEAREST; nothing is resampled at build time and tile
+  storage is unchanged. The viewer draws on the family's FINEST grid (the
+  reference, not `pyramids[0]`); band level `j` ≡ reference level `j+k`, and a
+  reference tile maps to band tile `(z−k, x>>k, y>>k)` (band level 0 below `k`).
+  The gate is TS `nestedGridOffset`/`nestingOffset` (Python mirror:
+  `grid_nest.py`); everything else — a lattice offset by half a coarse pixel (one
+  odd fine pixel), rotation, non-power-of-two scales — stays refused. The far edge
+  may differ by one coarse pixel; the missing strip is no data. Same-grid bands
+  keep the exact pre-nesting shader path (identity transform → `texture(v_uv)`).
 
 ## Multi-field workspaces
 
