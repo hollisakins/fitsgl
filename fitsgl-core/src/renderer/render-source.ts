@@ -16,8 +16,8 @@
 
 import type { TilePyramid } from '../fpack/tile-source.js';
 import type { Manifest } from '../manifest.js';
-import { gridsMatch, type GridSpec } from '../wcs/grid-match.js';
-import { buildLevelGeoms, type LevelGeom } from './tile-manager.js';
+import { gridsMatch, nestedGridOffset, type GridSpec } from '../wcs/grid-match.js';
+import { buildLevelGeoms, TILE_SIZE, type LevelGeom } from './tile-manager.js';
 
 /** Single-band render source: one pyramid, drawn grayscale or via a colormap. */
 export interface SingleBandSource {
@@ -128,4 +128,79 @@ export function isCompatibleGrid(
   return (
     gridsMatch(gridSpec, manifestGridSpec(manifest)) && geomsEqual(geoms, buildLevelGeoms(manifest))
   );
+}
+
+/** Whether every level of `geoms` is tiled at the renderer's fixed `TILE_SIZE`. */
+function tiledAt256(geoms: Map<number, LevelGeom>): boolean {
+  for (const g of geoms.values()) {
+    if (g.nTilesX !== Math.ceil(g.levelW / TILE_SIZE)) return false;
+    if (g.nTilesY !== Math.ceil(g.levelH / TILE_SIZE)) return false;
+  }
+  return true;
+}
+
+/**
+ * The level offset at which `band` draws on the `ref` grid, or `null` if it cannot
+ * (the viewer's composite / `setSource` gate). `0` means the band shares the
+ * reference grid: either exactly (`gridsMatch` + `geomsEqual`, the pre-existing
+ * rule, so a same-grid dataset takes the unchanged path) or up to the one-pixel
+ * far-edge tolerance. `k ≥ 1` means the band is a coarser NESTED grid
+ * (`nestedGridOffset`): its level `j` covers exactly the sky of reference level
+ * `j + k`, so the renderer upsamples it at draw time (NEAREST) instead of anyone
+ * resampling it at build time. On top of the WCS check this requires every band
+ * level that lands on a reference level to be within one pixel of that level's
+ * shape (the trims of independent block-reduces), and both pyramids to be tiled
+ * at `TILE_SIZE` — a pyramid built with another fpack tile size would mis-tile
+ * (what `geomsEqual` used to catch for same-grid bands). Pure.
+ */
+export function nestingOffset(ref: Manifest, band: Manifest): number | null {
+  const refGeoms = buildLevelGeoms(ref);
+  const bandGeoms = buildLevelGeoms(band);
+  const refSpec = manifestGridSpec(ref);
+  const bandSpec = manifestGridSpec(band);
+  if (gridsMatch(refSpec, bandSpec) && geomsEqual(refGeoms, bandGeoms)) return 0;
+  const k = nestedGridOffset(refSpec, bandSpec);
+  if (k === null) return null;
+  if (!bandGeoms.has(0) || !tiledAt256(refGeoms) || !tiledAt256(bandGeoms)) return null;
+  for (const [j, bg] of bandGeoms) {
+    const rg = refGeoms.get(j + k);
+    if (rg === undefined) continue; // beyond the reference's depth: never drawn
+    if (Math.abs(bg.levelW - rg.levelW) > 1 || Math.abs(bg.levelH - rg.levelH) > 1) return null;
+  }
+  return k;
+}
+
+/**
+ * The finest grid among `candidates` that every manifest in `bands` nests into
+ * (`nestingOffset ≥ 0`), or `null` when there is none. This is the reference
+ * grid a composite draws on: a coarse band is upsampled onto it, never the other
+ * way round. Ties (equal offsets) keep the earliest candidate, so with
+ * `candidates = bands` an all-same-grid composite keeps its first band, exactly
+ * as before.
+ */
+export function finestNestingReference<T>(
+  bands: readonly Manifest[],
+  candidates: readonly T[],
+  manifestOf: (c: T) => Manifest,
+): T | null {
+  let best: T | null = null;
+  let bestDepth = -1;
+  for (const c of candidates) {
+    const m = manifestOf(c);
+    let depth = 0;
+    let ok = true;
+    for (const b of bands) {
+      const k = nestingOffset(m, b);
+      if (k === null) {
+        ok = false;
+        break;
+      }
+      depth = Math.max(depth, k);
+    }
+    if (ok && depth > bestDepth) {
+      best = c;
+      bestDepth = depth;
+    }
+  }
+  return best;
 }

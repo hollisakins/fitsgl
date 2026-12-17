@@ -52,10 +52,9 @@ import {
   type Mat2,
 } from './view-transform.js';
 import { parseWcs, pixToSky, type TanWcs } from '../wcs/tan.js';
-import { type GridSpec } from '../wcs/grid-match.js';
 import {
-  isCompatibleGrid,
-  manifestGridSpec,
+  finestNestingReference,
+  nestingOffset,
   normalizeSource,
   type RenderSource,
 } from './render-source.js';
@@ -91,12 +90,15 @@ import { buildPolygonFill, buildPolygonStroke } from '../overlay/polygon.js';
 import { pickRegion } from '../overlay/region-hit-test.js';
 import { RegionRenderer } from '../overlay/region-renderer.js';
 import {
+  IDENTITY_TEX_TRANSFORM,
   TileManager,
   allLevelTiles,
+  bandTexTransform,
   buildLevelGeoms,
   centerOutOrder,
   coarserFallback,
   commonResidentLevel,
+  compositeMaxLevel,
   compositeResidency,
   fallbackUV,
   finerFallback,
@@ -215,10 +217,21 @@ export interface CursorInfo {
   values: ReadonlyArray<number | null>;
   /** Convenience: the primary band's value (`values[0]`), or null. */
   value: number | null;
-  /** The pyramid level the value(s) were sampled from (the LOD drawn this frame). */
+  /** The pyramid level the value(s) were sampled from (the LOD drawn this frame),
+   *  on the viewer's reference grid. */
   level: number;
-  /** Whether `level === 0` — the value is the true native pixel (only near 1:1 zoom);
-   *  at coarser levels the value is block-averaged. */
+  /**
+   * Per band (parallel to `values`), the level of THAT band's own pyramid each
+   * value was read from. Equal to `level` for a band on the reference grid; for a
+   * nested coarser band (pixel scale `2^k` × the reference) it is `max(0, level - k)`
+   * — `0` means the value is that band's native pixel, which at reference levels
+   * finer than `k` is the coarse pixel upsampled under the cursor (exactly what is
+   * drawn there).
+   */
+  bandLevels: ReadonlyArray<number>;
+  /** Whether the primary band's value is its true native pixel (`bandLevels[0] === 0`,
+   *  i.e. `level === 0` on the reference grid — only near 1:1 zoom); at coarser
+   *  levels the value is block-averaged. */
   native: boolean;
   /** The topmost marker under the cursor, or null. Correlates the sky readout
    *  with the overlay hit-test in one event (decision D10). */
@@ -331,6 +344,17 @@ export interface DisplayState {
 }
 
 export interface FitsViewerOptions {
+  /**
+   * The pixel grid the viewer draws on (its world coordinates, WCS, zoom range
+   * and tile grid) — the manifest of a band whose grid every band shown, now or
+   * via a later `setSource`, nests into (`nestingOffset`: the same grid, or one
+   * coarser by a power of two with aligned pixel corners). Coarser bands are
+   * upsampled onto it at draw time. Default: the finest grid among the
+   * constructor's source bands. A host that may later switch to a FINER band of
+   * the same family (e.g. open on MIRI, then show NIRCam) passes the family's
+   * finest manifest here, since a `setSource` cannot move the world grid.
+   */
+  referenceGrid?: Manifest;
   /** GPU texture budget in tiles (LRU by last visible frame). Default 200. */
   textureBudget?: number;
   /**
@@ -459,11 +483,17 @@ export class FitsViewer {
   private bandLevels: TrilogyLevels[] = [];
   /** Per-band GPU texture budget; each manager gets this (so RGB ≈ 3× resident). */
   private readonly textureBudget: number;
-  /** The construction-time grid every `setSource` band must match (D7). */
-  private readonly gridSpec: GridSpec;
+  /** The reference grid's level geometry — the one tile grid every band is drawn
+   *  on (a nested coarser band maps onto it through its `TileManager`). */
   private readonly geoms: Map<number, LevelGeom>;
-  /** Coarsest level the PYRAMID provides (deepest z index); upper bound only. */
-  private readonly maxLevel: number;
+  /** Deepest level of the reference pyramid itself. */
+  private readonly refMaxLevel: number;
+  /**
+   * Coarsest reference level every CURRENT band can serve (`compositeMaxLevel`):
+   * the reference depth, capped where a nested coarser band runs out of levels.
+   * Upper bound only; recomputed by `setSource`.
+   */
+  private maxLevel: number;
   /**
    * Coarsest level the VIEWER ever displays or falls back to: the level shown at
    * the fit-to-window zoom. Zoom-out is clamped at fit, so levels coarser than
@@ -518,6 +548,10 @@ export class FitsViewer {
   private readonly uBk: WebGLUniformLocation | null;
   private readonly uNBands: WebGLUniformLocation | null;
   private readonly uWeightSum: WebGLUniformLocation | null;
+  /** Per-channel texcoord transforms (`u_bandXf[MAX_BANDS]`, nested grids). */
+  private readonly uBandXf: WebGLUniformLocation | null;
+  /** Scratch for the per-draw `u_bandXf` upload (4 floats per band). */
+  private readonly xfScratch = new Float32Array(MAX_BANDS * 4);
 
   private stretchMin = 0;
   private stretchMax = 1;
@@ -645,17 +679,22 @@ export class FitsViewer {
     this.canvas = canvas;
     const norm = normalizeSource(source);
     this.mode = norm.mode;
-    // The representative band defines the grid/WCS; in RGB mode every band shares
-    // it (verified below), so any band would do.
-    const representative = norm.pyramids[0];
-    this.manifest = representative.getManifest();
+    // The REFERENCE grid defines world coordinates, the WCS and the tile grid: the
+    // host's choice, else the finest grid among the source bands that every band
+    // nests into. Same-grid bands keep the first band, as before; a coarser nested
+    // band is upsampled onto it at draw time (verified per band below).
+    const manifests = norm.pyramids.map((p) => p.getManifest());
+    const reference =
+      options.referenceGrid ?? finestNestingReference(manifests, manifests, (m) => m);
+    if (reference === null) throw FitsViewer.gridError();
+    this.manifest = reference;
     const [nativeH, nativeW] = this.manifest.native_shape;
     this.nativeW = nativeW;
     this.nativeH = nativeH;
-    this.maxLevel = this.manifest.n_levels;
+    this.refMaxLevel = this.manifest.n_levels;
+    this.maxLevel = this.refMaxLevel;
     this.geoms = buildLevelGeoms(this.manifest);
     this.textureBudget = options.textureBudget ?? DEFAULT_TEXTURE_BUDGET;
-    this.gridSpec = manifestGridSpec(this.manifest);
     this.onFrame = options.onFrame;
     this.onCursor = options.onCursor;
     this.hiDpiLevels = options.hiDpiLevels ?? false;
@@ -717,6 +756,7 @@ export class FitsViewer {
     this.uBk = gl.getUniformLocation(this.program, 'u_bk');
     this.uNBands = gl.getUniformLocation(this.program, 'u_nBands');
     this.uWeightSum = gl.getUniformLocation(this.program, 'u_weightSum');
+    this.uBandXf = gl.getUniformLocation(this.program, 'u_bandXf');
 
     this.camera = new Camera(Math.max(1, canvas.width), Math.max(1, canvas.height));
     if (norm.pyramids.length > MAX_BANDS) {
@@ -724,15 +764,10 @@ export class FitsViewer {
         `FitsViewer: a composite mixes at most ${MAX_BANDS} bands (got ${norm.pyramids.length}).`,
       );
     }
-    // In RGB/multiband mode every band must share the construction grid (identical
-    // shape + WCS), so compositing samples all bands at one shared texcoord (D7).
-    // Verify the non-representative bands before building managers; throw on mismatch.
-    for (let i = 1; i < norm.pyramids.length; i++) {
-      this.assertCompatibleGrid(norm.pyramids[i]);
-    }
-    this.bandManagers = norm.pyramids.map(
-      (p) => new TileManager(gl, p, this.geoms, this.textureBudget, () => this.requestRender()),
-    );
+    // Every band must share the reference grid or nest in it (D7 + the nested
+    // exception); `buildManagers` throws on a band that does not.
+    this.bandManagers = this.buildManagers(norm.pyramids);
+    this.maxLevel = this.compositeDepth(this.bandManagers);
     this.bandPyramids = norm.pyramids;
     this.bandWeights = norm.weights ?? [];
     // The fit-level floor grid (the always-resident, hole-free fallback) is primed
@@ -1086,22 +1121,22 @@ export class FitsViewer {
     if (tiles.length === 0) return null;
 
     // lastLevel/lastBounds may predate a just-applied `setSource` (e.g. the RGB
-    // toggle calls this right after switching bands), but every band shares the
-    // grid (D7) and the viewport is unchanged — so the tile coords stay valid and
-    // we simply sample the same tiles from the new bands' pyramids.
+    // toggle calls this right after switching bands), but every band is drawn on
+    // the one reference grid and the viewport is unchanged — so the reference tile
+    // coords stay valid; each band maps them onto its own tiles (`bandTiles`).
     if (this.mode === 'rgb') {
       // mode==='rgb' ⇒ bandPyramids has exactly 3 entries (normalizeSource invariant).
       const roles = ['r', 'g', 'b'] as const;
       const out: AutoStretchResult = { mode: 'rgb', r: null, g: null, b: null };
       for (let i = 0; i < 3; i++) {
-        const range = await this.sampleVisiblePercentile(this.bandPyramids[i], level, tiles, pLo, pHi);
+        const range = await this.sampleVisiblePercentile(i, level, tiles, pLo, pHi);
         out[roles[i]] = range;
         if (range !== null) this.setChannelStretch(roles[i], range[0], range[1]);
       }
       return out;
     }
 
-    const range = await this.sampleVisiblePercentile(this.bandPyramids[0], level, tiles, pLo, pHi);
+    const range = await this.sampleVisiblePercentile(0, level, tiles, pLo, pHi);
     if (range === null) return null;
     this.setStretch(range[0], range[1]);
     return { mode: 'single', min: range[0], max: range[1] };
@@ -1137,13 +1172,14 @@ export class FitsViewer {
     const gathered = this.gatherVisibleTiles();
     if (gathered === null) return null;
     const { level, tiles } = gathered;
-    const bandHist = async (pyramid: TilePyramid): Promise<BandHistogram | null> => {
+    const bandHist = async (i: number): Promise<BandHistogram | null> => {
+      const pyramid = this.bandPyramids[i]!;
       // A band may lack coverage of some visible tiles (dropped all-NaN
       // supertiles); fetching those rejects, so histogram only what it has.
-      const covered = tiles.filter((t) => pyramid.hasTile(level, t.tileX, t.tileY));
+      const covered = this.bandTiles(i, level, tiles);
       let arrays: Float32Array[];
       try {
-        arrays = await Promise.all(covered.map((t) => pyramid.getTile(level, t.tileX, t.tileY)));
+        arrays = await Promise.all(covered.map((t) => pyramid.getTile(t.level, t.tileX, t.tileY)));
       } catch (err) {
         console.warn('FitsViewer.visibleHistogram: tile fetch failed; skipping this band:', err);
         return null;
@@ -1155,30 +1191,48 @@ export class FitsViewer {
     };
     if (this.mode === 'rgb') {
       // mode==='rgb' ⇒ bandPyramids has exactly 3 entries (normalizeSource invariant).
-      const [r, g, b] = await Promise.all([
-        bandHist(this.bandPyramids[0]),
-        bandHist(this.bandPyramids[1]),
-        bandHist(this.bandPyramids[2]),
-      ]);
+      const [r, g, b] = await Promise.all([bandHist(0), bandHist(1), bandHist(2)]);
       return { mode: 'rgb', r, g, b };
     }
-    const band = await bandHist(this.bandPyramids[0]);
+    const band = await bandHist(0);
     return band === null ? null : { mode: 'single', band };
   }
 
-  /** Fetch the given tiles from `pyramid` (cache hits) and percentile them. */
+  /**
+   * Band `i`'s own tiles behind the reference tiles `tiles` at `level`: mapped
+   * through the band's level offset (a nested coarse band reads its coarser
+   * level, or the level-0 tile several reference tiles share — deduplicated), and
+   * restricted to tiles its pyramid covers (dropped all-NaN supertiles reject).
+   */
+  private bandTiles(i: number, level: number, tiles: readonly TileCoord[]): TileCoord[] {
+    const m = this.bandManagers[i]!;
+    const pyramid = this.bandPyramids[i]!;
+    const seen = new Set<string>();
+    const out: TileCoord[] = [];
+    for (const t of tiles) {
+      const b = m.bandTile(level, t.tileX, t.tileY);
+      const key = tileKey(b.level, b.tileX, b.tileY);
+      if (seen.has(key) || !pyramid.hasTile(b.level, b.tileX, b.tileY)) continue;
+      seen.add(key);
+      out.push(b);
+    }
+    return out;
+  }
+
+  /** Fetch band `i`'s tiles behind `tiles` (cache hits) and percentile them. */
   private async sampleVisiblePercentile(
-    pyramid: TilePyramid,
+    i: number,
     level: number,
     tiles: readonly TileCoord[],
     pLo: number,
     pHi: number,
   ): Promise<[number, number] | null> {
+    const pyramid = this.bandPyramids[i]!;
     try {
       // Skip tiles this band has no coverage of (dropped all-NaN supertiles):
       // fetching one rejects, which would needlessly skip the whole band.
-      const covered = tiles.filter((t) => pyramid.hasTile(level, t.tileX, t.tileY));
-      const arrays = await Promise.all(covered.map((t) => pyramid.getTile(level, t.tileX, t.tileY)));
+      const covered = this.bandTiles(i, level, tiles);
+      const arrays = await Promise.all(covered.map((t) => pyramid.getTile(t.level, t.tileX, t.tileY)));
       return percentileRange(arrays, pLo, pHi, PERCENTILE_SAMPLE_CAP);
     } catch (err) {
       // A tile fetch can fail (network/decoder); auto-stretch is best-effort, so
@@ -1193,11 +1247,14 @@ export class FitsViewer {
   /**
    * Switch what the viewer draws between a single band and an RGB composite, or
    * swap which pyramids fill R/G/B — live, for a band-picker UX. Every band in
-   * the new source must share the construction grid (identical shape + WCS, D7);
-   * a mismatch throws and the current source is kept. The grid is preserved, so
-   * North-up, the cursor sky readout, and any markers stay registered. New
+   * the new source must share the reference grid or nest in it — a coarser grid
+   * by a power of two with aligned pixel corners, upsampled at draw time
+   * (`nestingOffset`; D7's one exception). A mismatch throws and the current
+   * source is kept (`acceptsSource` asks first). The reference grid is preserved,
+   * so North-up, the cursor sky readout, and any markers stay registered. New
    * managers are built and primed before the old ones are destroyed, so GPU
-   * textures are never leaked. (A genuinely different grid needs a new viewer.)
+   * textures are never leaked. (A grid outside the reference's nesting family —
+   * or a band finer than the reference — needs a new viewer.)
    */
   setSource(source: RenderSource): void {
     const norm = normalizeSource(source);
@@ -1206,11 +1263,7 @@ export class FitsViewer {
         `FitsViewer: a composite mixes at most ${MAX_BANDS} bands (got ${norm.pyramids.length}).`,
       );
     }
-    for (const p of norm.pyramids) this.assertCompatibleGrid(p);
-
-    const next = norm.pyramids.map(
-      (p) => new TileManager(this.gl, p, this.geoms, this.textureBudget, () => this.requestRender()),
-    );
+    const next = this.buildManagers(norm.pyramids);
     const old = this.bandManagers;
     this.bandManagers = next;
     this.bandPyramids = norm.pyramids;
@@ -1219,10 +1272,14 @@ export class FitsViewer {
     // stale until the host re-applies a fit (the explorer does on a source swap).
     this.bandLevels = [];
     this.mode = norm.mode;
-    // Prime + budget the fit-level floor grid for the new managers (mirrors the
-    // constructor's deferred prime). The floor level is unchanged (same grid), so
-    // this re-fetches the floor on the fresh managers rather than recomputing it.
-    this.primeFloor();
+    // A nested coarser band can cap the selectable depth (`compositeMaxLevel`), so
+    // the fit-level floor may move. `updateZoomLimits` re-primes when it does;
+    // otherwise prime + budget the unchanged floor on the fresh managers (mirrors
+    // the constructor's deferred prime).
+    const prevFloor = this.displayMaxLevel;
+    this.maxLevel = this.compositeDepth(next);
+    this.updateZoomLimits();
+    if (this.displayMaxLevel === prevFloor) this.primeFloor();
     for (const m of old) m.destroy();
     this.requestRender();
   }
@@ -1332,18 +1389,49 @@ export class FitsViewer {
   }
 
   /**
-   * Throw unless `pyramid` shares the viewer's construction grid: identical
-   * native shape + WCS (`gridsMatch`) and identical per-level geometry
-   * (`geomsEqual`, which catches a same-shape pyramid built with a different
-   * tile size). This is what lets every band reuse the one set of grid-derived
-   * viewer state and one shared UV per composite tile.
+   * Whether every band of `source` can be drawn on this viewer's reference grid
+   * (`nestingOffset` non-null): what `setSource` checks before it switches. A
+   * host can ask first and build a new viewer instead of catching the throw.
    */
-  private assertCompatibleGrid(pyramid: TilePyramid): void {
-    if (!isCompatibleGrid(this.gridSpec, this.geoms, pyramid.getManifest())) {
-      throw new Error(
-        'FitsViewer: RGB band grid does not match the viewer grid — identical native shape and WCS are required for compositing (decision D7).',
-      );
-    }
+  acceptsSource(source: RenderSource): boolean {
+    const ref = this.manifest;
+    return normalizeSource(source).pyramids.every((p) => nestingOffset(ref, p.getManifest()) !== null);
+  }
+
+  private static gridError(): Error {
+    return new Error(
+      'FitsViewer: band grid does not fit the viewer grid — compositing needs the same native grid + WCS, or a coarser grid nested in it (same tangent point, pixel scale 2^k×, pixel corners aligned; decision D7).',
+    );
+  }
+
+  /**
+   * One `TileManager` per band, each on the band's OWN level geometry and the
+   * level offset at which its grid nests in the reference (0 = same grid). Throws
+   * — before creating anything — if any band does not nest. This is what lets
+   * every band reuse the one reference tile selection and grid-derived state.
+   */
+  private buildManagers(pyramids: readonly TilePyramid[]): TileManager[] {
+    const offsets = pyramids.map((p) => nestingOffset(this.manifest, p.getManifest()));
+    if (offsets.some((k) => k === null)) throw FitsViewer.gridError();
+    return pyramids.map(
+      (p, i) =>
+        new TileManager(
+          this.gl,
+          p,
+          buildLevelGeoms(p.getManifest()),
+          this.textureBudget,
+          () => this.requestRender(),
+          offsets[i]!,
+        ),
+    );
+  }
+
+  /** Deepest reference level every band in `managers` can serve. */
+  private compositeDepth(managers: readonly TileManager[]): number {
+    return compositeMaxLevel(
+      this.refMaxLevel,
+      managers.map((m) => ({ maxLevel: m.maxBandLevel, offset: m.levelOffset })),
+    );
   }
 
   /**
@@ -2164,7 +2252,7 @@ export class FitsViewer {
         // dissolves in over the finer detail it covers rather than over the
         // cleared frame. (Hard cuts return op === 1 and skip this.)
         if (op < 1) this.drawSingleBandFallback(orient, mgr, level, t.tileX, t.tileY, rect);
-        this.drawTile(orient, rect, entry.texture, 0, 0, 1, 1, op);
+        this.drawTile(orient, rect, entry.texture, 0, 0, 1, 1, op, this.texXf(mgr, level, t.tileX, t.tileY, rect));
         continue;
       }
       // Not resident yet: request it, and fill from the best resident neighbour —
@@ -2203,7 +2291,8 @@ export class FitsViewer {
       if (fbEntry !== undefined && fbGeom !== undefined) {
         const ancestor = tileWorldRect(fbGeom, fb.tileX, fb.tileY);
         const [u0, v0, u1, v1] = fallbackUV(rect, ancestor);
-        this.drawTile(orient, rect, fbEntry.texture, u0, v0, u1, v1, 1);
+        const xf = this.texXf(mgr, fb.level, fb.tileX, fb.tileY, ancestor);
+        this.drawTile(orient, rect, fbEntry.texture, u0, v0, u1, v1, 1, xf);
       }
     }
     const finer = finerFallback(level, tileX, tileY, (l, x, y) => mgr.has(l, x, y));
@@ -2214,7 +2303,8 @@ export class FitsViewer {
           const fe = mgr.acquire(ft.level, ft.tileX, ft.tileY);
           if (fe === undefined) continue; // raced an eviction; skip this sub-tile
           const fRect = tileWorldRect(fGeom, ft.tileX, ft.tileY);
-          this.drawTile(orient, fRect, fe.texture, 0, 0, 1, 1, 1);
+          const xf = this.texXf(mgr, ft.level, ft.tileX, ft.tileY, fRect);
+          this.drawTile(orient, fRect, fe.texture, 0, 0, 1, 1, 1, xf);
         }
       }
     }
@@ -2303,6 +2393,7 @@ export class FitsViewer {
           1,
           1,
           op,
+          this.compositeXf(level, t.tileX, t.tileY, ct.textures),
         );
         continue;
       }
@@ -2359,6 +2450,7 @@ export class FitsViewer {
           u1,
           v1,
           1,
+          this.compositeXf(common.level, common.tileX, common.tileY, ct.textures),
         );
       }
     }
@@ -2384,6 +2476,7 @@ export class FitsViewer {
             1,
             1,
             1,
+            this.compositeXf(ft.level, ft.tileX, ft.tileY, ct.textures),
           );
         }
       }
@@ -2405,6 +2498,7 @@ export class FitsViewer {
     u1: number,
     v1: number,
     opacity: number,
+    xf: readonly [number, number, number, number],
   ): void {
     const gl = this.gl;
     const p00 = this.worldToNdc(orient, rect.x0, rect.y0);
@@ -2416,6 +2510,7 @@ export class FitsViewer {
     gl.uniform2f(this.uP01, p01.x, p01.y);
     gl.uniform2f(this.uP11, p11.x, p11.y);
     gl.uniform4f(this.uUV, u0, v0, u1, v1);
+    gl.uniform4f(this.uBandXf, xf[0], xf[1], xf[2], xf[3]);
     gl.uniform1f(this.uOpacity, opacity);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -2439,6 +2534,7 @@ export class FitsViewer {
     u1: number,
     v1: number,
     opacity: number,
+    xf: Float32Array,
   ): void {
     const gl = this.gl;
     const p00 = this.worldToNdc(orient, rect.x0, rect.y0);
@@ -2450,6 +2546,7 @@ export class FitsViewer {
     gl.uniform2f(this.uP01, p01.x, p01.y);
     gl.uniform2f(this.uP11, p11.x, p11.y);
     gl.uniform4f(this.uUV, u0, v0, u1, v1);
+    gl.uniform4fv(this.uBandXf, xf);
     gl.uniform1f(this.uOpacity, opacity);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texR);
@@ -2547,7 +2644,8 @@ export class FitsViewer {
             ) !== null,
         );
         if (op < 1) this.drawMultiBandFallback(orient, level, t.tileX, t.tileY, rect);
-        this.drawTileMultiBand(orient, rect, ct.textures, 0, 0, 1, 1, op);
+        const xf = this.compositeXf(level, t.tileX, t.tileY, ct.textures);
+        this.drawTileMultiBand(orient, rect, ct.textures, 0, 0, 1, 1, op, xf);
         continue;
       }
       this.drawMultiBandFallback(orient, level, t.tileX, t.tileY, rect);
@@ -2583,7 +2681,8 @@ export class FitsViewer {
       if (ct !== 'empty' && ct !== 'pending' && fbGeom !== undefined) {
         const ancestor = tileWorldRect(fbGeom, common.tileX, common.tileY);
         const [u0, v0, u1, v1] = fallbackUV(rect, ancestor);
-        this.drawTileMultiBand(orient, rect, ct.textures, u0, v0, u1, v1, 1);
+        const xf = this.compositeXf(common.level, common.tileX, common.tileY, ct.textures);
+        this.drawTileMultiBand(orient, rect, ct.textures, u0, v0, u1, v1, 1, xf);
       }
     }
     const finer = finerFallback(level, tileX, tileY, (l, x, y) =>
@@ -2596,7 +2695,8 @@ export class FitsViewer {
           const ct = this.compositeTile(ft.level, ft.tileX, ft.tileY);
           if (ct === 'empty' || ct === 'pending') continue; // raced an eviction; skip
           const fRect = tileWorldRect(fGeom, ft.tileX, ft.tileY);
-          this.drawTileMultiBand(orient, fRect, ct.textures, 0, 0, 1, 1, 1);
+          const xf = this.compositeXf(ft.level, ft.tileX, ft.tileY, ct.textures);
+          this.drawTileMultiBand(orient, fRect, ct.textures, 0, 0, 1, 1, 1, xf);
         }
       }
     }
@@ -2679,6 +2779,7 @@ export class FitsViewer {
     u1: number,
     v1: number,
     opacity: number,
+    xf: Float32Array,
   ): void {
     const gl = this.gl;
     const p00 = this.worldToNdc(orient, rect.x0, rect.y0);
@@ -2690,12 +2791,58 @@ export class FitsViewer {
     gl.uniform2f(this.uP01, p01.x, p01.y);
     gl.uniform2f(this.uP11, p11.x, p11.y);
     gl.uniform4f(this.uUV, u0, v0, u1, v1);
+    gl.uniform4fv(this.uBandXf, xf);
     gl.uniform1f(this.uOpacity, opacity);
     for (let i = 0; i < textures.length; i++) {
       gl.activeTexture(gl.TEXTURE0 + this.unitForBand(i));
       gl.bindTexture(gl.TEXTURE_2D, textures[i]);
     }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /**
+   * Band `m`'s texcoord transform for a draw whose shared texcoord spans the
+   * reference tile `(level, tileX, tileY)` with world rect `src`
+   * (`bandTexTransform`): the exact identity for a band on the reference grid, a
+   * sub-rectangle of a coarser nested band's texture otherwise.
+   */
+  private texXf(
+    m: TileManager,
+    level: number,
+    tileX: number,
+    tileY: number,
+    src: WorldRect,
+  ): readonly [number, number, number, number] {
+    const tex = m.textureFrame(level, tileX, tileY);
+    return tex === null ? IDENTITY_TEX_TRANSFORM : bandTexTransform(src, tex);
+  }
+
+  /**
+   * Per-channel transforms (`u_bandXf`, 4 floats per band) for a composite drawn
+   * from reference tile `(level, tileX, tileY)` with `textures` bound in band
+   * order; the 1×1 NaN stand-in of an absent band takes the identity. Written
+   * into a reused scratch buffer — consume before the next call.
+   */
+  private compositeXf(
+    level: number,
+    tileX: number,
+    tileY: number,
+    textures: readonly WebGLTexture[],
+  ): Float32Array {
+    const n = this.bandManagers.length;
+    const geom = this.geoms.get(level);
+    const src = geom !== undefined ? tileWorldRect(geom, tileX, tileY) : null;
+    for (let i = 0; i < n; i++) {
+      const xf =
+        src === null || textures[i] === this.nanTexture
+          ? IDENTITY_TEX_TRANSFORM
+          : this.texXf(this.bandManagers[i]!, level, tileX, tileY, src);
+      this.xfScratch[i * 4] = xf[0];
+      this.xfScratch[i * 4 + 1] = xf[1];
+      this.xfScratch[i * 4 + 2] = xf[2];
+      this.xfScratch[i * 4 + 3] = xf[3];
+    }
+    return this.xfScratch.subarray(0, n * 4);
   }
 
   /**
@@ -2774,12 +2921,19 @@ export class FitsViewer {
     // are RAM-resident because the frame just drew them), so this is a synchronous,
     // fetch-free peek that never kicks a load. `null` per band when not resident /
     // outside the image; `NaN` for a resident no-data pixel.
+    // Each band reads its OWN pyramid at its own level: a nested coarser band
+    // (offset k) at `max(0, level - k)`, located through its level geometry on the
+    // reference world grid — so the value is the band pixel drawn under the cursor
+    // (the coarse native pixel itself whenever the display is finer than it).
     const level = this.lastLevel;
-    const geom = insideImage ? this.geoms.get(level) : undefined;
-    const loc = geom !== undefined ? worldPixelToTileIndex(geom, world.x, world.y) : null;
-    const values: Array<number | null> = this.bandPyramids.map((pyr) => {
+    const bandLevels = this.bandManagers.map((m) => Math.max(0, level - m.levelOffset));
+    const values: Array<number | null> = this.bandPyramids.map((pyr, i) => {
+      if (!insideImage) return null;
+      const bl = bandLevels[i]!;
+      const geom = this.bandManagers[i]?.worldGeom(bl);
+      const loc = geom !== undefined ? worldPixelToTileIndex(geom, world.x, world.y) : null;
       if (loc === null) return null;
-      const tile = pyr.peekTile(level, loc.tileX, loc.tileY);
+      const tile = pyr.peekTile(bl, loc.tileX, loc.tileY);
       if (tile === undefined || loc.index >= tile.length) return null;
       return tile[loc.index]!;
     });
@@ -2797,7 +2951,8 @@ export class FitsViewer {
       values,
       value,
       level,
-      native: level === 0,
+      bandLevels,
+      native: (bandLevels[0] ?? level) === 0,
       marker,
       region,
     });

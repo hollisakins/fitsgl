@@ -439,7 +439,7 @@ describe('TILE_FRAG — weighted multi-band trilogy branch (u_mode == 2)', () =>
   it('accumulates per-band weighted, trilogy-stretched contributions', () => {
     const mb = TILE_FRAG.indexOf('u_mode == 2');
     expect(mb).toBeGreaterThan(0);
-    expect(TILE_FRAG).toContain('float v = sampleBand(i)');
+    expect(TILE_FRAG).toContain('float v = sampleBand(i, off)');
     expect(TILE_FRAG).toContain('scaleChannel(v, u_bx0[i], u_bx2[i], u_bk[i])');
     expect(TILE_FRAG).toContain('num += u_weight[i] * s');
     // Normalized by the host-precomputed Σ weights, with a per-channel zero guard.
@@ -453,8 +453,8 @@ describe('TILE_FRAG — weighted multi-band trilogy branch (u_mode == 2)', () =>
     // compile error). sampleBand() dispatches through literal indices instead;
     // assert no `u_band[<non-literal>]` slips back in.
     expect(TILE_FRAG).not.toMatch(/u_band\[\s*i\s*\]/);
-    expect(TILE_FRAG).toContain('texture(u_band[0], v_uv).r');
-    expect(TILE_FRAG).toContain(`texture(u_band[${MAX_BANDS - 1}], v_uv).r`);
+    expect(TILE_FRAG).toContain('sampleXf(u_band[0], u_bandXf[0], off)');
+    expect(TILE_FRAG).toContain(`sampleXf(u_band[${MAX_BANDS - 1}], u_bandXf[${MAX_BANDS - 1}], off)`);
   });
 
   it('emits the background only when ALL participating bands are NaN', () => {
@@ -473,10 +473,17 @@ describe('tile shaders — the single-UV constraint behind common-level-hold (M4
     expect(TILE_VERT.match(/out vec2 v_uv/g)?.length).toBe(1);
   });
 
-  it('the RGB fragment path samples all three bands at that one v_uv with per-channel intervals', () => {
-    expect(TILE_FRAG).toContain('texture(u_tile, v_uv).r');
-    expect(TILE_FRAG).toContain('texture(u_tileG, v_uv).r');
-    expect(TILE_FRAG).toContain('texture(u_tileB, v_uv).r');
+  it('the RGB fragment path samples all three bands from that one v_uv (per-channel transform) with per-channel intervals', () => {
+    // Each channel samples through u_bandXf[i]: the untouched v_uv sample for a
+    // same-grid band (identity sentinel), texel floor(v_uv · extent) + offset of
+    // a sub-rectangle for a nested coarser band.
+    expect(TILE_FRAG).toContain('if (xf.x == 0.0) return texture(tex, v_uv).r;');
+    expect(TILE_FRAG).toContain('vec2 t = min(floor(clamp(v_uv, 0.0, 1.0) * xf.xy), ceil(xf.xy) - 1.0);');
+    expect(TILE_FRAG).toContain('sampleXf(u_tile, u_bandXf[0], ro)');
+    expect(TILE_FRAG).toContain('sampleXf(u_tileG, u_bandXf[1], go)');
+    expect(TILE_FRAG).toContain('sampleXf(u_tileB, u_bandXf[2], bo)');
+    // Off a nested band's texture (its one-pixel-short far edge) reads as no data.
+    expect(TILE_FRAG).toContain('bool rn = isnan(r) || ro;');
     expect(TILE_FRAG).toContain('u_minRGB.r');
     expect(TILE_FRAG).toContain('u_minRGB.g');
     expect(TILE_FRAG).toContain('u_minRGB.b');
