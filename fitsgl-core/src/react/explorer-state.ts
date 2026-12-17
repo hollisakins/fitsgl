@@ -10,10 +10,12 @@
  *  - the **dataset is pure inventory** (bands + where they live + a grid group);
  *    RGB role assignment is *view state* a user changes live, never a data fact.
  *  - RGB compositing is the one operation constrained by grid: bands carry a
- *    `gridGroup`, and the picker offers an RGB channel a band only within the
- *    active group (cross-grid filters grey out). The authoritative gate stays the
- *    renderer's `gridsMatch` at composite time — `gridGroup` is the advisory hint
- *    the UI greys by, exactly as the producer's build emits it.
+ *    `gridGroup` (co-gridded) and optionally a `gridFamily` (co-gridded OR nested
+ *    across pixel scales, e.g. MIRI 60 mas under NIRCam 30 mas), and the picker
+ *    offers an RGB channel a band only within the active family
+ *    (`compositeGroupOf`; cross-grid filters grey out). The authoritative gate
+ *    stays the renderer's at composite time (`nestingOffset`) — these ids are the
+ *    advisory hints the UI greys by, exactly as the producer's build emits them.
  */
 
 import {
@@ -48,6 +50,13 @@ export interface ExplorerBand {
    * greys cross-group bands. Defaults to 0 (a single-grid dataset = one group).
    */
   gridGroup?: number;
+  /**
+   * Composite family id: bands that are co-gridded OR nest into one finest grid
+   * across pixel scales (`2^k`, aligned pixel corners). Bands sharing it can be
+   * composited together — the coarser ones are upsampled at draw time. Omitted ⇒
+   * the family is the `gridGroup` (an old dataset, or one with a single scale).
+   */
+  gridFamily?: number;
   /** Native pixel scale, for a scale-bar / label. */
   pixelScaleArcsec?: number;
   /** Pivot wavelength (microns), for ordering filters blue→red in the trilogy
@@ -180,6 +189,16 @@ export function gridGroupOf(band: ExplorerBand): number {
   return band.gridGroup ?? 0;
 }
 
+/**
+ * The id compositing is constrained by: the band's nesting family when the
+ * dataset declares one, else its grid group. Every composite rule below (active
+ * group, greying, default triple, weighted-composite candidates, the RGB toggle)
+ * goes through this, so an old dataset without families behaves exactly as before.
+ */
+export function compositeGroupOf(band: ExplorerBand): number {
+  return band.gridFamily ?? gridGroupOf(band);
+}
+
 function find(bands: readonly ExplorerBand[], name: string): ExplorerBand | undefined {
   return bands.find((b) => b.name === name);
 }
@@ -194,7 +213,7 @@ export function rgbActiveGroup(
 ): number | null {
   for (const name of [rgb.r, rgb.g, rgb.b]) {
     const band = find(bands, name);
-    if (band !== undefined) return gridGroupOf(band);
+    if (band !== undefined) return compositeGroupOf(band);
   }
   return null;
 }
@@ -210,14 +229,14 @@ export function isBandSelectableForRgb(
   rgb: { r: string; g: string; b: string },
 ): boolean {
   const active = rgbActiveGroup(bands, rgb);
-  return active === null || gridGroupOf(band) === active;
+  return active === null || compositeGroupOf(band) === active;
 }
 
 /** The largest co-gridded group — the natural default for an RGB composite. */
 function largestGroup(bands: readonly ExplorerBand[]): ExplorerBand[] {
   const groups = new Map<number, ExplorerBand[]>();
   for (const b of bands) {
-    const g = gridGroupOf(b);
+    const g = compositeGroupOf(b);
     const list = groups.get(g);
     if (list === undefined) groups.set(g, [b]);
     else list.push(b);
@@ -298,7 +317,7 @@ export function groupBands(
   bands: readonly ExplorerBand[],
   activeGroup: number | null,
 ): ExplorerBand[] {
-  return bands.filter((b) => activeGroup === null || gridGroupOf(b) === activeGroup);
+  return bands.filter((b) => activeGroup === null || compositeGroupOf(b) === activeGroup);
 }
 
 /**
@@ -415,6 +434,7 @@ export function deriveViewerConfig(bands: readonly ExplorerBand[], state: Explor
 export function explorerBandsFromConfig(config: FitsglConfig): ExplorerBand[] {
   return config.dataset.bands.map((b) => {
     const band: ExplorerBand = { name: b.name, tiles: b.tiles.slice(), gridGroup: b.grid.group };
+    if (b.grid.family !== undefined) band.gridFamily = b.grid.family;
     if (b.label !== undefined) band.label = b.label;
     if (b.grid.pixelScaleArcsec !== undefined) band.pixelScaleArcsec = b.grid.pixelScaleArcsec;
     if (b.pivotUm !== undefined) band.wavelengthMicron = b.pivotUm;
@@ -478,7 +498,7 @@ export function defaultViewFromDataset(dataset: DatasetManifest): ExplorerDefaul
 export function canComposite(bands: readonly ExplorerBand[]): boolean {
   const counts = new Map<number, number>();
   for (const b of bands) {
-    const g = gridGroupOf(b);
+    const g = compositeGroupOf(b);
     counts.set(g, (counts.get(g) ?? 0) + 1);
   }
   for (const n of counts.values()) if (n >= 2) return true;

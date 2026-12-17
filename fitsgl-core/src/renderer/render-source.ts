@@ -26,10 +26,12 @@ export interface SingleBandSource {
 }
 
 /**
- * RGB composite render source: three single-band pyramids sharing an identical
- * pixel grid + WCS, drawn as one color image (R/G/B). The grids must match
- * (`gridsMatch`/`isCompatibleGrid`) because compositing samples all three at one
- * shared texcoord with no in-browser resampling (D7).
+ * RGB composite render source: three single-band pyramids drawn as one color
+ * image (R/G/B). Each band must share the viewer's reference grid or NEST in it
+ * (`nestingOffset`): compositing samples all three from one shared tile texcoord
+ * with no in-browser resampling (D7), except the narrow, exact nested case — a
+ * band `2^k` coarser with aligned pixel corners, sampled through a per-channel
+ * texel transform, i.e. NEAREST upsampling. Anything else is refused.
  */
 export interface RgbSource {
   kind: 'rgb';
@@ -46,11 +48,10 @@ export interface WeightedBand {
 }
 
 /**
- * Weighted multi-band composite (the faithful trilogy path): N co-gridded
- * single-band pyramids, each contributing to R/G/B by its own weight. Like
- * `RgbSource` every band must share an identical pixel grid + WCS
- * (`gridsMatch`/`isCompatibleGrid`) because compositing samples all bands at one
- * shared texcoord with no in-browser resampling (D7). `RgbSource` is the special
+ * Weighted multi-band composite (the faithful trilogy path): N single-band
+ * pyramids, each contributing to R/G/B by its own weight. Like `RgbSource` every
+ * band must share the reference grid or nest in it (`nestingOffset` — D7 and its
+ * one narrow nested-scale exception). `RgbSource` is the special
  * case of 3 bands with unit per-channel weights; it is kept separate so the
  * strict-3 (linear/log/asinh) draw path stays byte-identical.
  */

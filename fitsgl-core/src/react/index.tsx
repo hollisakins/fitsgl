@@ -44,6 +44,7 @@ import type {
   RegionHandlers,
   RegionInput,
   RegionPatch,
+  RenderSource,
   ResolvedMarker,
   ResolvedRegion,
   ResolvedTarget,
@@ -190,6 +191,8 @@ const FitsViewerComponent = forwardRef<FitsViewerHandle, FitsViewerProps>(functi
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewerRef = useRef<CoreViewer | null>(null);
   const pyramidsRef = useRef<Map<string, TilePyramid> | null>(null);
+  /** Rebuild the live viewer over the loaded pyramids (set by the load effect). */
+  const rebuildRef = useRef<(() => void) | null>(null);
   /** The config the live viewer currently reflects — the diff baseline. */
   const appliedRef = useRef<ViewerConfig | null>(null);
   /** Latest props the async load + event trampolines need, refreshed each render. */
@@ -382,6 +385,88 @@ const FitsViewerComponent = forwardRef<FitsViewerHandle, FitsViewerProps>(functi
     // and the apply effect can't reconcile a viewer that doesn't exist yet — so the
     // post-construction apply + the diff baseline read the FRESHEST committed config
     // (`latest`) at resolution time, closing that window with no extra effect run.
+    // Construct the viewer over loaded pyramids and make it live. Reads the
+    // FRESHEST committed config (`latest`): every band is loaded, so if the host
+    // switched view mid-load the viewer is born showing the freshest selection,
+    // consistent with `appliedRef = latest`. Also the rebuild path, for a view the
+    // live viewer cannot take by `setSource` (outside its grid family). Returns
+    // false (after `onError`) when construction fails.
+    const buildViewer = (pyramids: Map<string, TilePyramid>): boolean => {
+      const latest = latestRef.current.config;
+      // A frame must draw before autoStretch works; reset per viewer build.
+      frameSeenRef.current = false;
+      pendingStretchRef.current = null;
+
+      const onFrameWrapper = (info: ViewerFrameInfo): void => {
+        if (!frameSeenRef.current) {
+          frameSeenRef.current = true;
+          const pending = pendingStretchRef.current;
+          if (pending !== null) {
+            pendingStretchRef.current = null;
+            pending();
+          }
+        }
+        latestRef.current.cb.onFrame?.(info);
+      };
+
+      const options: FitsViewerOptions = {
+        onFrame: onFrameWrapper,
+        // Every loaded band may be the reference grid: the viewer draws on the
+        // finest grid of the view's nesting family, so switching to any band of
+        // that family (e.g. MIRI ⇄ NIRCam) stays a cheap in-place `setSource`.
+        referenceCandidates: [...pyramids.values()].map((p) => p.getManifest()),
+      };
+      if (latestRef.current.textureBudget !== undefined) options.textureBudget = latestRef.current.textureBudget;
+      if (latestRef.current.hiDpiLevels !== undefined) options.hiDpiLevels = latestRef.current.hiDpiLevels;
+      if (latest.northUp !== undefined) options.northUp = latest.northUp;
+      // onCursor is fixed at construction: install the trampoline only when the
+      // host wants the readout now (so the core skips pointer work otherwise).
+      if (latestRef.current.cb.onCursor !== undefined) {
+        options.onCursor = (info) => latestRef.current.cb.onCursor?.(info);
+      }
+
+      let viewer: CoreViewer;
+      try {
+        viewer = new CoreViewer(canvas, renderSourceForView(latest.view, pyramids), options);
+      } catch (err) {
+        latestRef.current.cb.onError?.(err);
+        return false;
+      }
+      localViewer = viewer;
+      viewerRef.current = viewer;
+      pyramidsRef.current = pyramids;
+
+      // The constructor reflects `latest.view` (the source built from it) +
+      // `latest.northUp`; apply the rest from the freshest committed config.
+      if (latest.view.mode === 'single' && latest.view.colormap !== undefined) {
+        viewer.setColormap(latest.view.colormap);
+      }
+      if (latest.stretch?.mode !== undefined) viewer.setStretchMode(latest.stretch.mode);
+      applyControlledStretch(viewer, latest);
+      installMarkerHandlers();
+      installRegionHandlers();
+      applyInitialOverlay(viewer, latest);
+
+      // From here the viewer reflects `latest`; the apply effect diffs against it.
+      // Every display field was applied above, so no apply-effect re-run is needed
+      // now — a later prop change drives it via the signature deps.
+      appliedRef.current = latest;
+      latestRef.current.cb.onReady?.(handleRef.current as FitsViewerHandle);
+      return true;
+    };
+
+    // Replace the live viewer with a fresh one over the SAME pyramids (no reload):
+    // the apply effect's path for a view outside the viewer's grid family. The
+    // world grid changes with it, so the camera starts over (fit) — as on a load.
+    const rebuild = (): void => {
+      if (cancelled || localPyramids === null) return;
+      localViewer?.destroy();
+      localViewer = null;
+      viewerRef.current = null;
+      appliedRef.current = null;
+      buildViewer(localPyramids); // a failure reports onError; the pyramids stay ours
+    };
+
     const { config, tileOptions } = latestRef.current;
     loadViewerSource(config, tileOptions)
       .then(({ pyramids }) => {
@@ -391,66 +476,12 @@ const FitsViewerComponent = forwardRef<FitsViewerHandle, FitsViewerProps>(functi
           localPyramids = null;
           return;
         }
-        const latest = latestRef.current.config;
-        // A frame must draw before autoStretch works; reset per viewer build.
-        frameSeenRef.current = false;
-        pendingStretchRef.current = null;
-
-        const onFrameWrapper = (info: ViewerFrameInfo): void => {
-          if (!frameSeenRef.current) {
-            frameSeenRef.current = true;
-            const pending = pendingStretchRef.current;
-            if (pending !== null) {
-              pendingStretchRef.current = null;
-              pending();
-            }
-          }
-          latestRef.current.cb.onFrame?.(info);
-        };
-
-        const options: FitsViewerOptions = { onFrame: onFrameWrapper };
-        if (latestRef.current.textureBudget !== undefined) options.textureBudget = latestRef.current.textureBudget;
-        if (latestRef.current.hiDpiLevels !== undefined) options.hiDpiLevels = latestRef.current.hiDpiLevels;
-        if (latest.northUp !== undefined) options.northUp = latest.northUp;
-        // onCursor is fixed at construction: install the trampoline only when the
-        // host wants the readout now (so the core skips pointer work otherwise).
-        if (latestRef.current.cb.onCursor !== undefined) {
-          options.onCursor = (info) => latestRef.current.cb.onCursor?.(info);
-        }
-
-        let viewer: CoreViewer;
-        try {
-          // Build the source from `latest.view` (not the view loadViewerSource used):
-          // every band is loaded, so if the host switched view mid-load the viewer is
-          // born showing the freshest selection, consistent with `appliedRef = latest`.
-          const liveSource = renderSourceForView(latest.view, pyramids);
-          viewer = new CoreViewer(canvas, liveSource, options);
-        } catch (err) {
+        if (!buildViewer(pyramids)) {
           for (const p of pyramids.values()) p.destroy();
           localPyramids = null; // freed here — don't let destroyLocal double-free
-          latestRef.current.cb.onError?.(err);
           return;
         }
-        localViewer = viewer;
-        viewerRef.current = viewer;
-        pyramidsRef.current = pyramids;
-
-        // The constructor reflects `latest.view` (the source built from it) +
-        // `latest.northUp`; apply the rest from the freshest committed config.
-        if (latest.view.mode === 'single' && latest.view.colormap !== undefined) {
-          viewer.setColormap(latest.view.colormap);
-        }
-        if (latest.stretch?.mode !== undefined) viewer.setStretchMode(latest.stretch.mode);
-        applyControlledStretch(viewer, latest);
-        installMarkerHandlers();
-        installRegionHandlers();
-        applyInitialOverlay(viewer, latest);
-
-        // From here the viewer reflects `latest`; the apply effect diffs against it.
-        // Every display field was applied above, so no apply-effect re-run is needed
-        // now — a later prop change drives it via the signature deps.
-        appliedRef.current = latest;
-        latestRef.current.cb.onReady?.(handleRef.current as FitsViewerHandle);
+        rebuildRef.current = rebuild;
       })
       .catch((err: unknown) => {
         if (!cancelled) latestRef.current.cb.onError?.(err);
@@ -458,6 +489,7 @@ const FitsViewerComponent = forwardRef<FitsViewerHandle, FitsViewerProps>(functi
 
     return () => {
       cancelled = true;
+      if (rebuildRef.current === rebuild) rebuildRef.current = null;
       // Tear down exactly what this effect instance created; clear the shared refs
       // if they still point at it (a newer load may have already replaced them).
       if (viewerRef.current === localViewer) {
@@ -489,7 +521,31 @@ const FitsViewerComponent = forwardRef<FitsViewerHandle, FitsViewerProps>(functi
     const plan = planConfigUpdate(prev, next);
     if (plan.reloadBands) return; // owned by the load effect
 
-    if (plan.setSource) viewer.setSource(renderSourceForView(next.view, pyramids));
+    if (plan.setSource) {
+      let source: RenderSource;
+      try {
+        source = renderSourceForView(next.view, pyramids);
+      } catch (err) {
+        latestRef.current.cb.onError?.(err);
+        return;
+      }
+      if (!viewer.acceptsSource(source)) {
+        // Outside the viewer's grid family (a band on another grid, or one finer
+        // than the reference): `setSource` cannot move the world grid, so rebuild
+        // the viewer over the loaded pyramids. The rebuild applies the whole
+        // config and re-baselines `appliedRef` itself.
+        rebuildRef.current?.();
+        return;
+      }
+      try {
+        viewer.setSource(source);
+      } catch (err) {
+        // Never let a refused source throw out of a React effect; the viewer keeps
+        // its previous source, and the baseline stays put so a later change retries.
+        latestRef.current.cb.onError?.(err);
+        return;
+      }
+    }
     if (plan.colormap) {
       viewer.setColormap(next.view.mode === 'single' ? next.view.colormap ?? null : null);
     }
@@ -585,6 +641,7 @@ export {
   // weight matrices) — no React, no GL; unit-testable in the host.
   bandRailModel,
   canComposite,
+  compositeGroupOf,
   groupBands,
   hasZscalePreset,
   isBandSelectableForRgb,

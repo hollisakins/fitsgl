@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { gridsMatch, gridsNest, nestedGridOffset, type GridSpec } from '../src/wcs/grid-match.js';
+import { gridFamilies, gridsMatch, gridsNest, nestedGridOffset, type GridSpec } from '../src/wcs/grid-match.js';
 import { pixToSky } from '../src/wcs/tan.js';
 import { parseWcs } from '../src/wcs/tan.js';
 import {
@@ -164,5 +164,23 @@ describe('nestingOffset — manifest-level gate (WCS + per-level geometry)', () 
     // no common reference
     const other = pyramidManifest(FINE_SHAPE, tanWcs({ crpix: [10.5, 10.5], scaleDeg: SCALE_30MAS }));
     expect(finestNestingReference([fineM, other], [fineM, other], id)).toBeNull();
+  });
+});
+
+describe('gridFamilies — composite families (mirrors the producer)', () => {
+  const fine = { wcs: tanWcs({ crpix: [650.5, 550.5], scaleDeg: SCALE_30MAS }), shape: [1101, 1302] as const };
+  const coarse = { wcs: tanWcs({ crpix: scaledCrpix([650.5, 550.5], 2), scaleDeg: 2 * SCALE_30MAS }), shape: [550, 651] as const };
+  const coarser = { wcs: tanWcs({ crpix: scaledCrpix([650.5, 550.5], 4), scaleDeg: 4 * SCALE_30MAS }), shape: [275, 325] as const };
+  const off = {
+    wcs: tanWcs({ crpix: [scaledCrpix([650.5, 550.5], 2)[0] + 0.5, scaledCrpix([650.5, 550.5], 2)[1]], scaleDeg: 2 * SCALE_30MAS }),
+    shape: [550, 651] as const,
+  };
+  it('groups nested scales under the finest grid, numbered by first appearance', () => {
+    // Declared coarse-first: the family still roots at the fine grid.
+    expect(gridFamilies([coarse, off, fine, coarser, fine], [0, 1, 2, 3, 2])).toEqual([0, 1, 0, 0, 0]);
+  });
+  it('is the identity on groups for a single-scale dataset', () => {
+    expect(gridFamilies([fine, fine], [0, 0])).toEqual([0, 0]);
+    expect(gridFamilies([coarse, off], [0, 1])).toEqual([0, 1]);
   });
 });

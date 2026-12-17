@@ -345,16 +345,17 @@ export interface DisplayState {
 
 export interface FitsViewerOptions {
   /**
-   * The pixel grid the viewer draws on (its world coordinates, WCS, zoom range
-   * and tile grid) — the manifest of a band whose grid every band shown, now or
-   * via a later `setSource`, nests into (`nestingOffset`: the same grid, or one
-   * coarser by a power of two with aligned pixel corners). Coarser bands are
-   * upsampled onto it at draw time. Default: the finest grid among the
-   * constructor's source bands. A host that may later switch to a FINER band of
-   * the same family (e.g. open on MIRI, then show NIRCam) passes the family's
-   * finest manifest here, since a `setSource` cannot move the world grid.
+   * Other grids the viewer may adopt as its REFERENCE grid — pass every band of
+   * the dataset (their manifests). The reference grid defines the viewer's world
+   * coordinates, WCS, zoom range and tile grid, and a `setSource` cannot move it:
+   * it is the finest grid, among the source's bands and these candidates, that
+   * every source band nests into (`nestingOffset`: the same grid, or one coarser
+   * by a power of two with aligned pixel corners; coarser bands are upsampled onto
+   * it at draw time). With candidates, a viewer opened on a coarse band (MIRI)
+   * already draws on its family's finest grid (NIRCam), so a later `setSource` to
+   * any band of that family is accepted. Default: only the source's own bands.
    */
-  referenceGrid?: Manifest;
+  referenceCandidates?: readonly Manifest[];
   /** GPU texture budget in tiles (LRU by last visible frame). Default 200. */
   textureBudget?: number;
   /**
@@ -680,12 +681,16 @@ export class FitsViewer {
     const norm = normalizeSource(source);
     this.mode = norm.mode;
     // The REFERENCE grid defines world coordinates, the WCS and the tile grid: the
-    // host's choice, else the finest grid among the source bands that every band
-    // nests into. Same-grid bands keep the first band, as before; a coarser nested
-    // band is upsampled onto it at draw time (verified per band below).
+    // finest grid, among the source bands and the host's candidates, that every
+    // source band nests into. Same-grid bands keep the first band, as before (ties
+    // keep the earliest); a coarser nested band is upsampled onto it at draw time
+    // (verified per band below).
     const manifests = norm.pyramids.map((p) => p.getManifest());
-    const reference =
-      options.referenceGrid ?? finestNestingReference(manifests, manifests, (m) => m);
+    const reference = finestNestingReference(
+      manifests,
+      [...manifests, ...(options.referenceCandidates ?? [])],
+      (m) => m,
+    );
     if (reference === null) throw FitsViewer.gridError();
     this.manifest = reference;
     const [nativeH, nativeW] = this.manifest.native_shape;

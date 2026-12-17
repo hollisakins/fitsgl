@@ -17,6 +17,15 @@
  * tolerance compare (no rounding-bucket cliff): exact integer shape, exact
  * CTYPE, and great-circle sky agreement at the four image corners + centre
  * within a small fraction of a pixel.
+ *
+ * NARROW EXCEPTION (nested pixel scales, below): `nestedGridOffset` also admits a
+ * band whose grid is EXACTLY a `2^k`-coarser lattice of the reference — same
+ * projection and tangent point, CD scaled by `2^k`, pixel corners aligned — which
+ * the renderer composites by NEAREST upsampling at draw time (e.g. MIRI 60 mas
+ * under NIRCam 30 mas). Nothing is resampled at build time and no other grid
+ * pairing is admitted: a lattice offset by half a coarse pixel, rotation, a
+ * non-power-of-two scale, another tangent point or projection stay refused. This
+ * does not reopen reprojection (SP7) or general in-browser resampling (D7).
  */
 
 import { parseWcs, pixToSky, type TanWcs } from './tan.js';
@@ -211,4 +220,47 @@ export function nestedGridOffset(ref: GridSpec, band: GridSpec): number | null {
  */
 export function gridsNest(a: GridSpec, b: GridSpec): boolean {
   return nestedGridOffset(a, b) !== null || nestedGridOffset(b, a) !== null;
+}
+
+/** Mean pixel scale of a grid (arcsec/px), `Infinity` without a usable WCS. */
+function specScale(spec: GridSpec): number {
+  const w = parseWcs(spec.wcs);
+  return w === null ? Infinity : pixelScaleArcsec(w);
+}
+
+/**
+ * Composite family ids (0-based, by first appearance) for bands with grids
+ * `specs` and co-grid `groups`: bands that are co-gridded or nest into one finest
+ * grid. Mirrors the producer's `assign_grid_families` (fitsgl-py `grid_nest.py`):
+ * every family has a ROOT, its finest grid, that every member nests into — so any
+ * subset of a family composites on the root grid. Same-group bands always share a
+ * family. Grids are visited finest first (ties in declaration order) and each
+ * joins the first family whose root it nests into, else founds one. Advisory: the
+ * renderer re-checks the full pyramids (`nestingOffset`) at composite time. Pure.
+ */
+export function gridFamilies(specs: readonly GridSpec[], groups: readonly number[]): number[] {
+  const rep = new Map<number, number>();
+  groups.forEach((g, i) => {
+    if (!rep.has(g)) rep.set(g, i);
+  });
+  const scale = new Map<number, number>();
+  for (const [g, i] of rep) scale.set(g, specScale(specs[i]!));
+  const order = [...rep.keys()].sort((a, b) => scale.get(a)! - scale.get(b)! || rep.get(a)! - rep.get(b)!);
+  const roots: number[] = [];
+  const rootOf = new Map<number, number>();
+  for (const g of order) {
+    const band = specs[rep.get(g)!]!;
+    let root = roots.find((r) => nestedGridOffset(specs[rep.get(r)!]!, band) !== null);
+    if (root === undefined) {
+      roots.push(g);
+      root = g;
+    }
+    rootOf.set(g, root);
+  }
+  const ids = new Map<number, number>();
+  return groups.map((g) => {
+    const r = rootOf.get(g)!;
+    if (!ids.has(r)) ids.set(r, ids.size);
+    return ids.get(r)!;
+  });
 }

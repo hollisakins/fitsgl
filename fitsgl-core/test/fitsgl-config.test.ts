@@ -164,6 +164,25 @@ describe('validateFitsglConfig', () => {
     expect(() => validateFitsglConfig(badGroup)).toThrow(/grid.group must be an integer/);
   });
 
+  it('reads the optional grid.family (nested pixel scales) and validates it', () => {
+    expect(validateFitsglConfig(raw()).dataset.bands[0].grid.family).toBeUndefined();
+    const fam = raw();
+    (fam.dataset as { bands: unknown[] }).bands = [
+      { name: 'a', tiles: ['a.json'], grid: { group: 0, family: 0 } },
+      { name: 'b', tiles: ['b.json'], grid: { group: 1, family: 0, pixelScaleArcsec: 0.06 } },
+    ];
+    fam.defaultView = { mode: 'rgb', r: 'b', g: 'a', b: 'a' };
+    const c = validateFitsglConfig(fam);
+    expect(c.dataset.bands.map((b) => b.grid)).toEqual([
+      { group: 0, family: 0 },
+      { group: 1, family: 0, pixelScaleArcsec: 0.06 },
+    ]);
+    const bad = raw();
+    (bad.dataset as { bands: unknown[] }).bands = [{ name: 'a', tiles: ['a.json'], grid: { group: 0, family: '0' } }];
+    bad.defaultView = { mode: 'single', band: 'a' };
+    expect(() => validateFitsglConfig(bad)).toThrow(/grid.family must be an integer/);
+  });
+
   it('rejects default-view references that do not resolve', () => {
     expect(() => validateFitsglConfig({ ...raw(), defaultView: { mode: 'rgb', r: 'a', g: 'b', b: 'nope' } })).toThrow(
       /defaultView.b references unknown band "nope"/,
@@ -325,6 +344,36 @@ describe('fitsglConfigFromDataset', () => {
     expect(c.dataset.bands[0].grid.pixelScaleArcsec).toBe(0.36);
     expect(c.defaultView).toEqual({ mode: 'rgb', r: 'a', g: 'b', b: 'c' });
     // The bridge output must itself validate.
+    expect(() => validateFitsglConfig(JSON.parse(JSON.stringify(c)))).not.toThrow();
+  });
+
+  it('emits no family for a single-scale dataset (family = group)', () => {
+    const c = fitsglConfigFromDataset(DATASET, 'https://cdn/set/dataset.json');
+    expect(c.dataset.bands.every((b) => b.grid.family === undefined)).toBe(true);
+  });
+
+  it('puts a nested 2x-coarser band in its fine grid family', () => {
+    // 2x coarser, pixel corners aligned: CRPIX c/2 + 1/4, half the shape.
+    const coarse: DatasetBand = {
+      ...dband('m', 150),
+      shape: [50, 50],
+      crpix: [25.25, 25.25],
+      cd: [-0.0002, 0, 0, 0.0002],
+      pixel_scale_arcsec: 0.72,
+    };
+    const offset: DatasetBand = { ...coarse, name: 'o', path: 'o/manifest.json', crpix: [25.75, 25.25] };
+    const c = fitsglConfigFromDataset(
+      { ...DATASET, bands: [coarse, ...DATASET.bands, offset] },
+      'https://cdn/set/dataset.json',
+    );
+    const grids = c.dataset.bands.map((b) => [b.name, b.grid.group, b.grid.family]);
+    expect(grids).toEqual([
+      ['m', 0, 0],
+      ['a', 1, 0],
+      ['b', 1, 0],
+      ['c', 2, 1],
+      ['o', 3, 2], // half a coarse pixel off: refused, a family of its own
+    ]);
     expect(() => validateFitsglConfig(JSON.parse(JSON.stringify(c)))).not.toThrow();
   });
 
