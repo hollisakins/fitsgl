@@ -313,6 +313,28 @@ viewer.destroy();
 for (const p of pyramids.values()) p.destroy();
 ```
 
+**Mixed pixel scales.** A composite may mix bands whose grids *nest*: the same
+tangent plane, a pixel scale `2^k` coarser, pixel corners aligned (e.g. MIRI 60 mas
+under NIRCam 30 mas; `fitsgl.json` marks them with a shared `grid.family`). The
+viewer draws on the finest such grid — its *reference grid*, which fixes world
+coordinates, the WCS and the zoom range — and upsamples coarser bands at draw time
+under NEAREST; the hover readout reports each band's own pixel. `setSource` cannot
+move the reference grid, so pass every band as a candidate up front and ask before
+switching:
+
+```ts
+const viewer = new FitsViewer(canvas, source, {
+  // Draw on the finest grid of the view's family, so any band of it can follow.
+  referenceCandidates: [...pyramids.values()].map((p) => p.getManifest()),
+});
+if (viewer.acceptsSource(next)) viewer.setSource(next);
+else { /* another grid family: destroy() and construct a new FitsViewer */ }
+```
+
+`<FitsViewer>`/`<FitsExplorer>` do this for you (a view outside the current family
+rebuilds the viewer over the already-loaded pyramids). Grids that do not nest
+exactly are refused, as before.
+
 Useful core `FitsViewer` methods (a common subset; all on the instance, also
 reachable in React via `handle.getViewer()`):
 
@@ -418,7 +440,8 @@ A non-exhaustive tour of `@fitsgl/core`:
   element with the `fgl-embed` class to receive (or override) the design tokens.
   The pure view-model helpers ride along: `bandRailModel`, `canComposite`,
   `rainbowAction`, `trilogyComposite`, `isTrilogyComposite`,
-  `isBandSelectableForRgb`, `rgbActiveGroup`, `groupBands`, `hasZscalePreset`.
+  `isBandSelectableForRgb`, `rgbActiveGroup`, `groupBands`, `compositeGroupOf`
+  (a band's composite family: `gridFamily`, else `gridGroup`), `hasZscalePreset`.
 - **Colormaps:** `COLORMAP_NAMES`, `COLORMAP_SIZE`, `isColormapName`,
   `colormapRGB`.
 - **WCS:** `parseWcs`, `pixToSky`, `skyToPix`, `parseSkyCoord` (free-form RA/Dec

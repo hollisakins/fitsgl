@@ -344,6 +344,19 @@ Key notes, verified against the parser:
   footprint change (a band added/removed/resized) rebuilds the affected bands
   automatically (no `--overwrite` needed). Set `false` to keep each band on its
   own grid.
+- **Mixed pixel scales.** Bands at different pixel scales composite together when
+  their grids nest exactly: the same projection and tangent point, a scale ratio
+  of `2^k` (e.g. NIRCam 30 mas and MIRI 60 mas), and pixel corners aligned (the
+  coarse grid's CRPIX is `c/2^k + (2^k−1)/2^(k+1)` of the fine one's). The build
+  stores each band at its own scale — nothing is resampled and no extra tiles are
+  written — and records the relation as `grid.family` in `fitsgl.json`; the
+  viewer upsamples the coarse band at draw time (NEAREST). Anything that does not
+  nest exactly (a lattice offset by half a coarse pixel, rotation, a
+  non-power-of-two ratio, another tangent point) stays a separate family, as
+  before: it shows on its own but does not composite. `shared_grid` padding is
+  planned per pixel scale, so if it moves a padded frame's origin by an odd
+  number of fine pixels the bands stop nesting; give each scale a common
+  footprint (or `shared_grid = false`) when mixing scales.
 - A `name` that isn't URL-safe is slugged automatically (with a warning unless
   you set an explicit `label`).
 
