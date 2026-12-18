@@ -298,6 +298,7 @@ def render_toml(plan: InitPlan, config_dir: Path) -> str:
     lines += [
         "[build]",
         "quantize_level = 8",
+        "# lossless = true   # bit-exact GZIP_2 tiles instead of lossy RICE_1 (larger files)",
         "tile_size = 256",
         "",
         "[viewer]",

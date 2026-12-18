@@ -17,8 +17,10 @@ dir or config.
 
 Reuse keys on a band's *presence*, not on the parameters it was built with, so
 ``--overwrite`` forces a full clean rebuild of every band — pass it after changing
-a ``[build]`` knob (tile size, quantization, supertile blocks). ``fitsgl.json`` and
-the viewer are always re-emitted regardless.
+a ``[build]`` knob (tile size, quantization, supertile blocks). The one exception
+is ``[build].lossless``: a band built with the other setting is rebuilt
+automatically, so flipping it never ships the wrong kind of tiles. ``fitsgl.json``
+and the viewer are always re-emitted regardless.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .bands import detect_band, detect_band_from_filename
-from .build_pyramid import DEFAULT_SUPERTILE_BLOCKS, build_pyramid
+from .build_pyramid import build_pyramid
 from .catalog import ingest_catalog
 from .config import DatasetConfig
 from .dataset import grid_hash
@@ -53,7 +55,9 @@ class BuildResult:
     reused_bands: tuple[str, ...] = ()  # bands reused from a prior build (not rebuilt)
 
 
-def _band_cache_valid(band_dir: Path, frame: GridFrame | None = None) -> Manifest | None:
+def _band_cache_valid(
+    band_dir: Path, frame: GridFrame | None = None, lossless: bool | None = None
+) -> Manifest | None:
     """Return the cached manifest if ``band_dir`` is a complete, reusable build, else None.
 
     A band is reusable when its ``manifest.json`` loads and every supertile file it
@@ -66,6 +70,9 @@ def _band_cache_valid(band_dir: Path, frame: GridFrame | None = None) -> Manifes
     removed, or resized that grew the co-gridded group's union — flips the expected
     hash, so the stale band is rebuilt onto the new shared grid rather than silently
     left at the old shape (which would break the RGB composite).
+
+    With ``lossless``, every cached level must have been built with that setting;
+    otherwise the band is rebuilt (lossy tiles must never pass for lossless ones).
     """
     manifest_path = band_dir / "manifest.json"
     if not manifest_path.is_file():
@@ -75,6 +82,8 @@ def _band_cache_valid(band_dir: Path, frame: GridFrame | None = None) -> Manifes
     except (OSError, ValueError, KeyError):
         return None
     if not manifest.levels:
+        return None
+    if lossless is not None and any(lvl.lossless != lossless for lvl in manifest.levels):
         return None
     for level in manifest.levels:
         for st in level.supertiles:
@@ -255,7 +264,9 @@ def build_dataset(
         final = dataset_dir / band.name
         multi = len(band.inputs) > 1
         src_desc = f"{len(band.inputs)} tiles" if multi else band.inputs[0].name
-        cached = None if overwrite else _band_cache_valid(final, frame)
+        cached = (
+            None if overwrite else _band_cache_valid(final, frame, config.build.lossless)
+        )
         if cached is not None:
             log(f"[{i}/{total}] band {band.name}  (reused — already built; pass --overwrite to rebuild)")
             manifest = cached
@@ -273,11 +284,9 @@ def build_dataset(
                 stem=band.name if (multi or frame is not None) else None,
                 tile_size=config.build.tile_size,
                 quantize_level=config.build.quantize_level,
-                supertile_blocks=(
-                    config.build.supertile_blocks
-                    if config.build.supertile_blocks is not None
-                    else DEFAULT_SUPERTILE_BLOCKS
-                ),
+                lossless=config.build.lossless,
+                # None → the builder's default for the codec (48, or 32 lossless).
+                supertile_blocks=config.build.supertile_blocks,
                 processes=processes,
                 verify=verify,
                 grid_frame=frame,

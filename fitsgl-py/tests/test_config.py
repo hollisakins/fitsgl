@@ -624,3 +624,12 @@ def test_viewer_trilogy_satpercent_rejects_above_one(tmp_path):
     # exactly 1 (one percent of pixels clipped) is the top of the honored range
     p = _viewer_toml(tmp_path, 'default = "single"\n[viewer.trilogy]\nsatpercent = 1.0')
     assert load_config(p).viewer.trilogy == {"satpercent": 1.0}
+
+
+def test_build_lossless_flag(tmp_path):
+    touch(tmp_path, "a.fits")
+    base = '[dataset]\nname = "d"\n[[dataset.bands]]\nname = "a"\ninput = "a.fits"\n'
+    assert load_config(write_toml(tmp_path, base)).build.lossless is False
+    assert load_config(write_toml(tmp_path, base + "[build]\nlossless = true\n")).build.lossless is True
+    with pytest.raises(ValueError, match=r"\[build\]\.lossless must be a boolean"):
+        load_config(write_toml(tmp_path, base + '[build]\nlossless = "yes"\n'))

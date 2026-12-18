@@ -88,9 +88,13 @@ class BuildSpec:
     """``[build]`` — passes through to :func:`build_pyramid.build_pyramid`."""
 
     quantize_level: int = 8
+    #: Write every level as unquantized GZIP_2 (bit-exact float32) instead of lossy
+    #: RICE_1. ``quantize_level`` is then ignored.
+    lossless: bool = False
     tile_size: int = 256
     #: Max render-tiles per side per supertile file. ``None`` → the builder's default
-    #: (``build_pyramid.DEFAULT_SUPERTILE_BLOCKS``); set to override.
+    #: (``build_pyramid.DEFAULT_SUPERTILE_BLOCKS``, or ``…_LOSSLESS`` when lossless);
+    #: set to override.
     supertile_blocks: int | None = None
     #: Co-grid bands that share a WCS but cover different tile footprints onto one
     #: shared grid (NaN-padding the smaller ones) so they composite in RGB. On by
@@ -362,6 +366,10 @@ def _parse_build(raw: object) -> BuildSpec:
             v = raw[key]
             _require(isinstance(v, int) and not isinstance(v, bool), f"[build].{key} must be an integer")
             setattr(out, key, v)
+    if "lossless" in raw:
+        ll = raw["lossless"]
+        _require(isinstance(ll, bool), "[build].lossless must be a boolean")
+        out.lossless = ll
     if "shared_grid" in raw:
         sg = raw["shared_grid"]
         _require(isinstance(sg, bool), "[build].shared_grid must be a boolean")

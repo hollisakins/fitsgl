@@ -113,7 +113,12 @@ files to astropy.
 
 ## `?fast=` and lossiness
 
-The pyramid these helpers address is the display product: `RICE_1`,
+By default the pyramid these helpers address is the display product: `RICE_1`,
 `quantize_level=8`, `SUBTRACTIVE_DITHER_2` — lossy but ~0.03% photometry-faithful.
 That is the `?fast=true` path. A `?fast=false` request that needs the raw lossless
 mosaic reads that mosaic directly and is out of scope for this API.
+
+A pyramid built with `[build].lossless = true` is unquantized `GZIP_2` instead, and
+the same helpers address it unchanged: `tile_params` reports
+`compression_type="GZIP_2"` (no `zscale`), and a range-read tile gunzips and
+un-shuffles to the exact float32 pixels of that level.
