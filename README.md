@@ -1,9 +1,6 @@
 # FitsGL
 
-**Turn FITS mosaics into a fast, browser-native viewer you can host on any static
-file server.** There is no tile server and no backend. The browser fetches only
-the compressed tiles it needs over HTTP range requests, decodes them itself, and
-renders them in WebGL2.
+**Interactive FITS mosaics in the browser, rendered from the data itself and hosted as plain static files.**
 
 [![CI](https://github.com/hollisakins/fitsgl/actions/workflows/ci.yml/badge.svg)](https://github.com/hollisakins/fitsgl/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/fitsgl)](https://pypi.org/project/fitsgl/)
@@ -14,12 +11,52 @@ renders them in WebGL2.
 
 [![FitsGL showing a JWST/NIRCam RGB composite of the Extended Groth Strip](docs/img/viewer-egs.jpg)](https://fitsgl.vercel.app)
 
-<sub>The demo is a JWST/NIRCam mosaic of the Extended Groth Strip: 21 filters
-(F070W–F480M) at 30 mas/pixel. By default it shows a trilogy RGB composite that
-weights six broadband filters; pick any single band from the dropdown at the top.
-It is served straight from Cloudflare R2 as static files.</sub>
+<sub>The live demo: a 21-filter JWST/NIRCam mosaic of the Extended Groth Strip, 30,000 × 51,899 pixels per filter at 30 mas, shown as a trilogy RGB composite of six broadband filters.
+All 10.6 GB sit in a Cloudflare R2 bucket as static files, with no server behind the viewer.</sub>
 
----
+## Why FitsGL?
+
+Modern imaging surveys produce mosaics with billions of pixels, in a dozen or more filters.
+Sharing them is harder than it should be.
+The usual way to put one on the web is a pre-computed PNG, or a pyramid of them, with the stretch and colors baked in.
+Want to bring out faint structure with a different stretch, check a pixel value, or swap the filter in the red channel?
+Make the images again.
+<!-- caveat: a reader may know of HiPS/Aladin-style FITS tiling; we don't compare against it here -->
+
+**FitsGL puts the FITS data itself in the browser.**
+The `fitsgl` Python package turns your mosaics into multi-resolution pyramids of compressed FITS tiles, and the viewer streams just the tiles in view and renders them on the GPU.
+With FitsGL, you can:
+
+1. **Render the actual data.**
+   What's on screen is your mosaic's pixel values, and the readout under the cursor gives the value, the pixel position, and RA/Dec.
+   <!-- caveat: tiles are quantized (RICE_1, q=8, dithered), ~0.03% photometric fidelity, not lossless -->
+   <!-- hedged: What's on screen is your mosaic's pixel values, quantized to ~0.03%, and the readout ... -->
+2. **Stretch it on the fly.**
+   Scales, limits, colormaps, and multi-filter RGB composites all update on the GPU, so changing the display costs no new downloads.
+3. **Make cutouts automatically.**
+   The tiles are standard fpacked FITS, so a server can cut a stamp at any position straight from the published pyramid: `plan_cutout` picks the resolution level and the tiles that cover the region, and astropy reads them directly.
+   <!-- caveat: fitsgl plans the cutout and addresses the bytes; the decode and stamp/thumbnail step is a few lines of astropy the consumer writes -->
+4. **Host it anywhere, with no server.**
+   A build is a folder of static files.
+   Any host that honors HTTP range requests will do: an S3 or R2 bucket, nginx, or your laptop running `fitsgl serve`.
+
+**The demo above opens a 10.6 GB mosaic after downloading under 2 MB.**
+Zooming in fetches only the tiles in view, at the resolution on screen, and the browser keeps them in a local cache for the next visit.
+<!-- caveat: measured for the default (fully zoomed-out) view in headless Chromium at 1400x850; zooming in fetches more -->
+
+**Isn't the pyramid lossy?**
+Yes, deliberately.
+Each level is quantized (`RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2`), which keeps the files small while staying faithful to ~0.03% in photometry.
+That's the right trade for a display product; for measurements, ship the raw, lossless mosaic alongside it.
+
+**Do I need to know web development?**
+No.
+`pip install fitsgl` ships the viewer prebuilt, so going from FITS files to a published site takes a handful of commands and no Node.
+If you do have a web app, the same engine is on npm as `@fitsgl/core`, with a drop-in React component.
+
+**What else is in the viewer?**
+Go-to-coordinate with a pinned crosshair, a ruler for separations and position angles, an RA/Dec graticule, north-up, the FITS header, PNG export, and links that share the exact view.
+It overlays catalogs from a CSV, composites bands on nested pixel scales (e.g., MIRI at 60 mas under NIRCam at 30 mas) without resampling, and can publish several fields behind one landing page.
 
 ## How it works
 
@@ -31,62 +68,34 @@ It is served straight from Cloudflare R2 as static files.</sub>
                                    • viewer (index.html)
 ```
 
-1. **`fitsgl` (Python, [`fitsgl-py/`](fitsgl-py))** turns each band's mosaic into
-   a multi-resolution pyramid. Each level halves the resolution, and each level
-   is a standard *fpacked* FITS file (`.fits.fz`, `RICE_1`-compressed in small
-   tiles). The build writes a self-contained site: the pyramids, a `fitsgl.json`
-   describing the bands and default view, and a copy of the prebuilt viewer.
-2. **`@fitsgl/core` (TypeScript, [`fitsgl-core/`](fitsgl-core))** is the
-   browser engine. For the current view it works out which compressed tiles are
-   visible, then fetches just those byte ranges. Plain HTTP `Range` requests
-   reach into a large file without downloading all of it. A pool of web workers
-   decodes the tiles, and the GPU applies the stretch, colormap, and RGB
-   compositing, so changing the display never touches the network. Decoded and
-   compressed tiles are cached in memory and in IndexedDB.
+`fitsgl` ([`fitsgl-py/`](fitsgl-py)) builds one pyramid per band.
+Each level halves the resolution and is a standard fpacked FITS file (`.fits.fz`), `RICE_1`-compressed in small tiles, with its own WCS.
+Large levels are split into supertiles to stay under the ~512 MB object cap on Cloudflare R2, and mosaics that arrive pre-tiled on a shared WCS grid are ingested as they are.
+The build writes the pyramids, a `fitsgl.json` describing the bands and default view, and a copy of the viewer into one folder.
 
-Because the output is plain static files, "deploying" means copying a folder.
-`fitsgl deploy` automates that for Cloudflare R2 + CDN, but any host that honours
-`Range` requests works. `fitsgl verify` checks a host for you.
-
-## Features
-
-- **Huge mosaics, small downloads.** Pyramids are cut into supertiles so a level
-  never exceeds the ~512 MB object cap of Cloudflare R2. Pre-tiled mosaics that
-  share a WCS grid are ingested as they are.
-- **Multi-band display.** Single bands use scales, limit presets, an interactive
-  histogram, and colormaps. Composites can be simple RGB or a *trilogy* RGB with
-  per-band R/G/B weights.
-- **Nested pixel scales.** Bands whose grids nest exactly (e.g. MIRI at 60 mas
-  under NIRCam at 30 mas) composite together without resampling.
-- **Astronomer tooling.** Live RA/Dec and pixel readout, go-to-coordinate with a
-  pinned crosshair, a ruler (separation and PA), an RA/Dec graticule, north-up,
-  a FITS header viewer, PNG export, and shareable view links.
-- **Catalog overlays** from a CSV, with tooltips and click handlers when you
-  embed the viewer.
-- **Multi-field sites.** A workspace builds and deploys several fields and adds a
-  landing page that lets visitors switch between them.
-- **Server-side cutouts.** A small Python read API plans cutouts against a
-  published pyramid and range-reads only the bytes it needs
-  ([docs/server-reads.md](docs/server-reads.md)).
-- **Decode correctness is tested** against astropy-generated fixtures: RICE and
-  GZIP round-trips are bit-exact.
+`@fitsgl/core` ([`fitsgl-core/`](fitsgl-core)) is the browser engine.
+For the current view, it works out which tiles are visible and fetches just those byte ranges from the `.fits.fz` files with HTTP `Range` requests.
+A pool of web workers decodes them, and the GPU applies the stretch, colormap, and RGB compositing.
+Decoded tiles stay in memory, and the compressed bytes go into the browser's IndexedDB.
+We test the decoders against astropy-generated fixtures: RICE and GZIP round-trips are bit-exact.
 
 ## Quickstart: publish your own mosaics
 
-Install the producer CLI (Python 3.10+). The viewer is bundled in the package,
-so you don't need Node.
+Install the producer CLI (Python 3.10+).
+The viewer comes prebuilt inside the package, so you don't need Node.
+Your mosaics need an ICRS + TAN WCS (SIP/TPV distortions are rejected), and bands are composited only on identical or nested grids, since FitsGL never reprojects or drizzles.
 
 ```bash
 pip install fitsgl
 ```
 
-See it working on a synthetic dataset first:
+To check everything works, build and serve a synthetic dataset first:
 
 ```bash
 fitsgl demo --serve        # builds dist/demo/, then open the printed http://localhost:8000/
 ```
 
-Then go from real FITS files to a published site:
+Then, for your own mosaics:
 
 ```bash
 fitsgl init                 # scan the current directory, scaffold a fitsgl.toml
@@ -96,8 +105,7 @@ fitsgl serve dist/<name>    # preview locally, with HTTP Range support
 ```
 
 To publish, copy `dist/<name>/` to any static host that supports range requests.
-Or use the built-in Cloudflare R2 deploy, which uploads only the files that
-changed and then purges the CDN:
+For Cloudflare R2, `fitsgl deploy` does this for you: it uploads only the files that changed, then purges the CDN cache.
 
 ```bash
 pip install "fitsgl[deploy]"
@@ -105,19 +113,11 @@ fitsgl deploy
 fitsgl verify https://<your-domain>/<prefix>/   # check Range, MIME types, CORS, caching
 ```
 
-Full reference: **[docs/cli.md](docs/cli.md)**. One-time hosting setup:
-**[docs/r2-setup.md](docs/r2-setup.md)**.
-
-> **What the pyramid is (and isn't).** Every level is a *display* product:
-> `RICE_1` with `quantize_level=8` and `SUBTRACTIVE_DITHER_2`. That is lossy,
-> though faithful to about 0.03% in photometry. Keep shipping your raw, lossless
-> mosaic for science. Inputs must be ICRS + TAN WCS. SIP/TPV distortions are
-> rejected, and FitsGL never reprojects or drizzles.
+The full CLI reference is in **[docs/cli.md](docs/cli.md)**, and the one-time R2 setup is in **[docs/r2-setup.md](docs/r2-setup.md)**.
 
 ## Embed the viewer in your own web app
 
-If you already have a site, use the engine directly instead of the bundled
-viewer:
+If you already have a web app, you can use the engine directly instead of the bundled viewer:
 
 ```bash
 npm install @fitsgl/core          # plus react + react-dom for the React components
@@ -143,10 +143,9 @@ export function SkyViewer() {
 }
 ```
 
-There are three ways in, from most to least batteries-included:
-`<FitsExplorer>` (the full UI), `<FitsViewer>` (a bare React canvas with your own
-controls), and a framework-agnostic vanilla `FitsViewer` class. See
-**[docs/core-integration.md](docs/core-integration.md)**.
+`<FitsExplorer>` is the full viewer from the demo.
+For your own controls, use `<FitsViewer>` (a bare React canvas) or the framework-agnostic `FitsViewer` class.
+All three are covered in **[docs/core-integration.md](docs/core-integration.md)**.
 
 ## Repository layout
 
@@ -184,17 +183,15 @@ npm --prefix fitsgl-core run build -- --watch &
 VITE_FITSGL_DATASET=https://<your-domain>/<prefix>/ npm --prefix viewer run dev
 ```
 
-After **any** change to `fitsgl-core/` or `viewer/`, re-vendor the viewer bundle
-that ships inside the Python package and commit the result. A test
-(`test_vendored_viewer_is_fresh`) fails until you do:
+After **any** change to `fitsgl-core/` or `viewer/`, rebuild the viewer bundle that ships inside the Python package and commit it.
+A test (`test_vendored_viewer_is_fresh`) fails until you do:
 
 ```bash
 npm --prefix viewer run build-vendor
 ```
 
-Every push to a branch gets a Vercel preview of the viewer, running against the
-same live tiles as the demo. [docs/dev-preview.md](docs/dev-preview.md) explains
-the setup. Release steps for both packages are in [CLAUDE.md](CLAUDE.md).
+Every push to a branch gets a Vercel preview of the viewer, running against the same live tiles as the demo ([docs/dev-preview.md](docs/dev-preview.md)).
+Release steps for both packages are in [CLAUDE.md](CLAUDE.md).
 
 ## License
 
