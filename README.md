@@ -1,6 +1,8 @@
 # FitsGL
 
-**Interactive FITS mosaics in the browser, rendered from the data itself and hosted as plain static files.**
+FitsGL is a browser-native renderer for large FITS mosaics.
+A Python pipeline (`fitsgl`) converts your mosaics into multi-resolution pyramids of fpacked FITS tiles, and a WebGL2 engine (`@fitsgl/core`) streams those tiles over HTTP range requests, decodes them in the browser, and renders them on the GPU.
+The output is a self-contained static site, which can be hosted on any object store or web server, with no tile server or backend.
 
 [![CI](https://github.com/hollisakins/fitsgl/actions/workflows/ci.yml/badge.svg)](https://github.com/hollisakins/fitsgl/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/fitsgl)](https://pypi.org/project/fitsgl/)
@@ -11,51 +13,38 @@
 
 [![FitsGL showing a JWST/NIRCam RGB composite of the Extended Groth Strip](docs/img/viewer-egs.jpg)](https://fitsgl.vercel.app)
 
-<sub>The live demo: a 21-filter JWST/NIRCam mosaic of the Extended Groth Strip, 30,000 × 51,899 pixels per filter at 30 mas, shown as a trilogy RGB composite of six broadband filters.
-All 10.6 GB sit in a Cloudflare R2 bucket as static files, with no server behind the viewer.</sub>
-
 ## Why FitsGL?
 
-Modern imaging surveys produce mosaics with billions of pixels, in a dozen or more filters.
-Sharing them is harder than it should be.
-The usual way to put one on the web is a pre-computed PNG, or a pyramid of them, with the stretch and colors baked in.
-Want to bring out faint structure with a different stretch, check a pixel value, or swap the filter in the red channel?
-Make the images again.
+Large mosaics are usually shared on the web as pre-computed PNG or JPEG images, or pyramids of them, with the stretch and color scheme fixed at build time.
+FitsGL serves the FITS data itself, so you can:
 <!-- caveat: a reader may know of HiPS/Aladin-style FITS tiling; we don't compare against it here -->
 
-**FitsGL puts the FITS data itself in the browser.**
-The `fitsgl` Python package turns your mosaics into multi-resolution pyramids of compressed FITS tiles, and the viewer streams just the tiles in view and renders them on the GPU.
-With FitsGL, you can:
-
-1. **Render the actual data.**
-   What's on screen is your mosaic's pixel values, and the readout under the cursor gives the value, the pixel position, and RA/Dec.
+1. **Render the actual data,** with pixel values, positions, and RA/Dec under the cursor.
    <!-- caveat: tiles are quantized (RICE_1, q=8, dithered), ~0.03% photometric fidelity, not lossless -->
-   <!-- hedged: What's on screen is your mosaic's pixel values, quantized to ~0.03%, and the readout ... -->
 2. **Stretch it on the fly.**
-   Scales, limits, colormaps, and multi-filter RGB composites all update on the GPU, so changing the display costs no new downloads.
+   Scales, limits, colormaps, and multi-filter RGB composites are computed on the GPU, with no new downloads.
 3. **Make cutouts automatically.**
-   The tiles are standard fpacked FITS, so a server can cut a stamp at any position straight from the published pyramid: `plan_cutout` picks the resolution level and the tiles that cover the region, and astropy reads them directly.
+   The tiles are standard fpacked FITS: `plan_cutout` selects the pyramid level and covering tiles for any position and size, and astropy reads them directly.
    <!-- caveat: fitsgl plans the cutout and addresses the bytes; the decode and stamp/thumbnail step is a few lines of astropy the consumer writes -->
-4. **Host it anywhere, with no server.**
-   A build is a folder of static files.
-   Any host that honors HTTP range requests will do: an S3 or R2 bucket, nginx, or your laptop running `fitsgl serve`.
+4. **Host it anywhere.**
+   Any static host that supports HTTP range requests works: S3, R2, nginx, or `fitsgl serve` locally.
 
-**The demo above opens a 10.6 GB mosaic after downloading under 2 MB.**
-That 10.6 GB is every resolution level for all 21 filters, ~12× smaller than the full-resolution mosaics themselves (131 GB as uncompressed float32).
-Zooming in fetches only the tiles in view, at the resolution on screen, and the browser keeps them in a local cache for the next visit.
+**The demo above opens a 10.6 GB, 21-filter JWST/NIRCam mosaic after downloading under 2 MB.**
+That 10.6 GB includes every resolution level and is ~12× smaller than the full-resolution mosaics themselves (131 GB as uncompressed float32).
+Zooming in fetches only the tiles in view, at the resolution on screen, and the browser caches them for the next visit.
 <!-- caveat: measured for the default (fully zoomed-out) view in headless Chromium at 1400x850; zooming in fetches more -->
 <!-- caveat: 131 GB = 21 x 30000 x 51899 x 4 bytes, science arrays only; originals with ERR/WHT extensions are larger, and losslessly compressed originals are smaller. -->
 <!-- hedged: That 10.6 GB is every resolution level for all 21 filters; the full-resolution science images alone are 131 GB as uncompressed float32. -->
 
 **Isn't the pyramid lossy?**
-Yes, deliberately.
-Each level is quantized (`RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2`), which keeps the files small while staying faithful to ~0.03% in photometry.
-That's the right trade for a display product; for measurements, ship the raw, lossless mosaic alongside it.
+Yes.
+By default, each level is quantized (`RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2`), which keeps the files small and is faithful to ~0.03% in photometry.
+That's a trade-off, and the quantization level is configurable (`[build].quantize_level`).
 
-**Do I need to know web development?**
+**Do I need a web stack?**
 No.
-`pip install fitsgl` ships the viewer prebuilt, so going from FITS files to a published site takes a handful of commands and no Node.
-If you do have a web app, the same engine is on npm as `@fitsgl/core`, with a drop-in React component.
+The viewer ships prebuilt inside the Python package, so building and publishing a site needs no Node.
+To embed the viewer in an existing web app, the same engine is on npm as `@fitsgl/core`, with a drop-in React component.
 
 **What else is in the viewer?**
 Go-to-coordinate with a pinned crosshair, a ruler for separations and position angles, an RA/Dec graticule, north-up, the FITS header, PNG export, and links that share the exact view.
@@ -73,14 +62,14 @@ It overlays catalogs from a CSV, composites bands on nested pixel scales (e.g., 
 
 `fitsgl` ([`fitsgl-py/`](fitsgl-py)) builds one pyramid per band.
 Each level halves the resolution and is a standard fpacked FITS file (`.fits.fz`), `RICE_1`-compressed in small tiles, with its own WCS.
-Large levels are split into supertiles to stay under the ~512 MB object cap on Cloudflare R2, and mosaics that arrive pre-tiled on a shared WCS grid are ingested as they are.
+Large levels are split into supertiles to stay under the ~512 MB object cap on Cloudflare R2.
+If a band's mosaic is already split into several files on a common WCS grid, you can pass them all in, and FitsGL combines them as they are.
 The build writes the pyramids, a `fitsgl.json` describing the bands and default view, and a copy of the viewer into one folder.
 
 `@fitsgl/core` ([`fitsgl-core/`](fitsgl-core)) is the browser engine.
 For the current view, it works out which tiles are visible and fetches just those byte ranges from the `.fits.fz` files with HTTP `Range` requests.
 A pool of web workers decodes them, and the GPU applies the stretch, colormap, and RGB compositing.
 Decoded tiles stay in memory, and the compressed bytes go into the browser's IndexedDB.
-We test the decoders against astropy-generated fixtures: RICE and GZIP round-trips are bit-exact.
 
 ## Quickstart: publish your own mosaics
 
