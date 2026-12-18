@@ -211,8 +211,9 @@ export interface CursorInfo {
    * resident no-data pixel; or `null` when that tile is not currently RAM-resident
    * (the readout stays fetch-free — it never kicks a load) or the cursor is outside
    * the image. Sampled from the DISPLAYED level (`level`), so when zoomed out the
-   * value is block-decimated, not the native pixel — see `native`. Values are RICE
-   * lossy-dequantized (display-grade, ~0.03% faithful), not the lossless mosaic.
+   * value is block-decimated, not the native pixel — see `native`. On a default
+   * (RICE) pyramid values are lossy-dequantized (display-grade, ~0.03% faithful); on
+   * a lossless (GZIP_2) pyramid they are the exact float32 pixels of that level.
    */
   values: ReadonlyArray<number | null>;
   /** Convenience: the primary band's value (`values[0]`), or null. */

@@ -20,7 +20,7 @@ FitsGL serves the FITS data itself, so you can:
 <!-- caveat: a reader may know of HiPS/Aladin-style FITS tiling; we don't compare against it here -->
 
 1. **Render the actual data,** with pixel values, positions, and RA/Dec under the cursor.
-   <!-- caveat: tiles are quantized (RICE_1, q=8, dithered), ~0.03% photometric fidelity, not lossless -->
+   <!-- caveat: by default the tiles are quantized (RICE_1, q=8, dithered), ~0.03% photometric fidelity; lossless is opt-in -->
 2. **Stretch it on the fly.**
    Scales, limits, colormaps, and multi-filter RGB composites are computed on the GPU, with no new downloads.
 3. **Make cutouts automatically.**
@@ -37,9 +37,11 @@ Zooming in fetches only the tiles in view, at the resolution on screen, and the 
 <!-- hedged: That 10.6 GB is every resolution level for all 21 filters; the full-resolution science images alone are 131 GB as uncompressed float32. -->
 
 **Isn't the pyramid lossy?**
-Yes.
-By default, each level is quantized (`RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2`), which keeps the files small and is faithful to ~0.03% in photometry.
-That's a trade-off, and the quantization level is configurable (`[build].quantize_level`).
+By default, yes.
+Each level is quantized (`RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2`), which keeps the files small and is faithful to ~0.03% in photometry.
+That's a trade-off, and it's configurable: `[build].lossless = true` writes bit-exact `GZIP_2` tiles instead, at roughly 4× the size.
+<!-- caveat: 3.7x measured on a synthetic 4096x4096 noise-dominated mosaic, not on real data -->
+<!-- hedged: ..., at several times the size. -->
 
 **Do I need a web stack?**
 No.

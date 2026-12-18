@@ -3,16 +3,23 @@
 Converts a single FITS mosaic into an N+1 level pyramid of independently
 fpacked FITS files (astropy ``CompImageHDU``), one file per resolution level.
 
-Every level is a **display-only** product: RICE_1, ``quantize_level=8``,
-``SUBTRACTIVE_DITHER_2``. This is lossy but scientifically negligible -- q=8
-preserves source photometry to ~0.03% on real (noise-dominated) data, and the
-dither seed is stored per level (ZDITHER0) so the browser can reverse it. The
-raw, lossless science mosaic is distributed separately, not by this pipeline.
+By default every level is a **display-only** product: RICE_1,
+``quantize_level=8``, ``SUBTRACTIVE_DITHER_2``. This is lossy but scientifically
+negligible -- q=8 preserves source photometry to ~0.03% on real (noise-dominated)
+data, and the dither seed is stored per level (ZDITHER0) so the browser can
+reverse it.
+
+With ``lossless=True`` every level is instead GZIP_2 with no quantization: the
+tiles decode bit-exactly to the float32 pixels (the input is cast to float32 on
+read, so a float64 or wide-integer input is exact only to float32). The files are
+larger, so the default supertile shrinks to keep each one under the CDN
+object-size cap (see :data:`DEFAULT_SUPERTILE_BLOCKS_LOSSLESS`).
 
 Every level shares a 256x256 fpack-internal tile size. Each file is written and
-then read back to verify the pixels round-trip within each fpack tile's own
-quantization step (``ZSCALE``, as recorded in the file) and the NaN mask exactly;
-a failed round-trip raises rather than emitting broken output.
+then read back to verify it: a lossy file must round-trip within each fpack
+tile's own quantization step (``ZSCALE``, as recorded in the file) with the NaN
+mask exact, and a lossless file must round-trip bit for bit. A failed round-trip
+raises rather than emitting broken output.
 """
 
 from __future__ import annotations
@@ -49,14 +56,20 @@ FPACK_TILE_SIZE = 256
 #: empirically against real COSMOS-Web tiles.
 DEFAULT_SUPERTILE_BLOCKS = 48
 
+#: Default supertile size for a lossless (GZIP_2) pyramid. Unquantized float32
+#: noise barely compresses, so the default 48 could reach ~604 MB per file (48x48
+#: tiles of 256x256 float32) and trip :data:`EDGE_CACHE_LIMIT_BYTES`. At 32 even an
+#: incompressible supertile is ~268 MB, comfortably under it.
+DEFAULT_SUPERTILE_BLOCKS_LOSSLESS = 32
+
 #: Hard ceiling per emitted ``.fits.fz``: Cloudflare's max cacheable object size on
 #: Free/Pro/Business plans. A supertile over this is a build error (reduce the block
 #: size) rather than a silently-uncacheable file.
 EDGE_CACHE_LIMIT_BYTES = 512 * 1024 * 1024
 
-#: Lossy quantization level applied to every RICE_1 level. q=8 preserves source
-#: photometry to ~0.03% on real (noise-dominated) data while compressing ~5-6x;
-#: the pyramid is display-only, so this is scientifically negligible.
+#: Lossy quantization level applied to every RICE_1 level (ignored when lossless).
+#: q=8 preserves source photometry to ~0.03% on real (noise-dominated) data while
+#: compressing ~5-6x; for a display product this is scientifically negligible.
 DEFAULT_QUANTIZE_LEVEL = 8
 
 #: astropy/CFITSIO quantize_method for SUBTRACTIVE_DITHER_2. Dithering removes the
@@ -441,6 +454,33 @@ def _verify_roundtrip(
         )
 
 
+def _verify_exact(original: np.ndarray, readback: np.ndarray, z: int) -> None:
+    """Verify a lossless file reads back bit for bit; raise if not.
+
+    The NaN mask must match, and every other pixel (finite or +/-inf) must have the
+    identical float32 bit pattern. NaN payloads are not compared: a NaN is no-data
+    whatever its bits. Done in row blocks so a multi-GB level never materializes
+    full-image temporaries.
+    """
+    if original.shape != readback.shape:
+        raise RuntimeError(f"z={z}: round-trip shape {readback.shape} != {original.shape}")
+    h, w = int(original.shape[0]), int(original.shape[1])
+    rows = max(1, 8_000_000 // max(1, w))
+    for r0 in range(0, h, rows):
+        o = np.ascontiguousarray(original[r0 : r0 + rows], dtype=np.float32)
+        b = np.ascontiguousarray(readback[r0 : r0 + rows], dtype=np.float32)
+        o_nan = np.isnan(o)
+        if not np.array_equal(o_nan, np.isnan(b)):
+            raise RuntimeError(f"z={z}: NaN mask changed on lossless round-trip")
+        diff = (o.view(np.uint32) != b.view(np.uint32)) & ~o_nan
+        if diff.any():
+            y, x = np.argwhere(diff)[0]
+            raise RuntimeError(
+                f"z={z}: lossless round-trip is not bit-exact at pixel (y={r0 + int(y)}, "
+                f"x={int(x)}): {o[y, x]!r} -> {b[y, x]!r}"
+            )
+
+
 # --------------------------------------------------------------------------- #
 # Input reading / validation
 # --------------------------------------------------------------------------- #
@@ -516,7 +556,7 @@ class _LevelTask:
     out_dir: str  # the band's output directory; the worker names its supertile files
     stem: str  # input stem, for the supertile filenames
     tile_size: int
-    quantize_level: int
+    quantize_level: int  # RICE_1 quantization; unused when ``lossless``
     supertile_blocks: int  # max render-tiles per side per supertile (K)
     size_budget: int  # hard per-file ceiling in bytes (EDGE_CACHE_LIMIT_BYTES)
     native_npy: str  # path to a .npy of the native array; workers mmap it (shared)
@@ -525,6 +565,7 @@ class _LevelTask:
     placements: tuple[PlacedTile, ...]
     verify: bool = True
     block: tuple[int, int, int, int] | None = None  # (tx0, ty0, snx, sny) or whole level
+    lossless: bool = False  # GZIP_2, unquantized, bit-exact (vs RICE_1 + dither)
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -590,18 +631,30 @@ def _write_supertile(
 ) -> str:
     """Write one supertile ``.fits.fz``, verify it, and return its actual ZCMPTYPE.
 
-    Same display-only RICE_1 + SUBTRACTIVE_DITHER_2 (q=8) encoding as a whole level;
-    a supertile is just a sub-rectangle written as its own self-contained file.
+    Same encoding as a whole level (lossy RICE_1 + SUBTRACTIVE_DITHER_2, or lossless
+    GZIP_2); a supertile is just a sub-rectangle written as its own self-contained file.
     """
-    hdu = fits.CompImageHDU(
-        data=sub,
-        header=header,
-        compression_type="RICE_1",
-        tile_shape=(task.tile_size, task.tile_size),
-        quantize_level=task.quantize_level,
-        quantize_method=SUBTRACTIVE_DITHER_2,
-        dither_seed=DITHER_SEED_CHECKSUM,
-    )
+    if task.lossless:
+        # quantize_level=0 disables quantization: GZIP_2 then stores the byte-shuffled
+        # float32 pixels themselves. (RICE_1 cannot do this for floats: it would cast
+        # them to integers.)
+        hdu = fits.CompImageHDU(
+            data=sub,
+            header=header,
+            compression_type="GZIP_2",
+            tile_shape=(task.tile_size, task.tile_size),
+            quantize_level=0,
+        )
+    else:
+        hdu = fits.CompImageHDU(
+            data=sub,
+            header=header,
+            compression_type="RICE_1",
+            tile_shape=(task.tile_size, task.tile_size),
+            quantize_level=task.quantize_level,
+            quantize_method=SUBTRACTIVE_DITHER_2,
+            dither_seed=DITHER_SEED_CHECKSUM,
+        )
     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(out_path, overwrite=True)
 
     # Read the ACTUAL compression keyword so the manifest hint can never drift from
@@ -612,16 +665,21 @@ def _write_supertile(
         bintable_header = hdul[1].header
         zcmptype = str(bintable_header["ZCMPTYPE"])
         _check_descriptor_overflow(bintable_header, task.z)
+        if task.lossless and "ZSCALE" in hdul[1].columns.names:
+            raise RuntimeError(f"z={task.z}: lossless file was written with quantization (ZSCALE)")
         zscale = None
         if task.verify and "ZSCALE" in hdul[1].columns.names:
             zscale = np.array(hdul[1].data["ZSCALE"], dtype=np.float64)
 
-    # Read back and verify the lossy round-trip before declaring it good (a second
-    # decode of this supertile); skippable (verify=False) when memory is tight.
+    # Read back and verify the round-trip before declaring it good (a second decode
+    # of this supertile); skippable (verify=False) when memory is tight.
     if task.verify:
         with fits.open(out_path) as hdul:
             readback = np.asarray(hdul[1].data)
-        _verify_roundtrip(sub, readback, task.z, task.tile_size, zscale)
+        if task.lossless:
+            _verify_exact(sub, readback, task.z)
+        else:
+            _verify_roundtrip(sub, readback, task.z, task.tile_size, zscale)
     return zcmptype
 
 
@@ -710,7 +768,7 @@ def _level_info(task: _LevelTask, supertiles: list[SupertileInfo], compression: 
         z=task.z,
         filename=supertiles[0].filename,
         compression=compression,
-        lossless=False,
+        lossless=task.lossless,
         shape=list(task.shape),
         fpack_tile_count=_tile_count(task.shape, task.tile_size),
         pixel_scale_arcsec=_pixel_scale_arcsec(level_wcs),
@@ -774,7 +832,8 @@ def build_pyramid(
     stem: str | None = None,
     tile_size: int = FPACK_TILE_SIZE,
     quantize_level: int = DEFAULT_QUANTIZE_LEVEL,
-    supertile_blocks: int = DEFAULT_SUPERTILE_BLOCKS,
+    lossless: bool = False,
+    supertile_blocks: int | None = None,
     size_budget_bytes: int = EDGE_CACHE_LIMIT_BYTES,
     processes: int | None = None,
     verify: bool = True,
@@ -798,9 +857,14 @@ def build_pyramid(
     tile_size
         fpack-internal tile size (default 256).
     quantize_level
-        RICE_1 quantization level applied to every level (default 8).
+        RICE_1 quantization level applied to every level (default 8). Ignored when
+        ``lossless``.
+    lossless
+        Write every level as unquantized GZIP_2, which decodes bit-exactly to the
+        float32 pixels, instead of lossy RICE_1. Default False.
     supertile_blocks
-        Max render-tiles per side per supertile file (``K``, default 48). A level
+        Max render-tiles per side per supertile file (``K``). ``None`` (the default)
+        picks 48, or 32 when ``lossless`` (:data:`DEFAULT_SUPERTILE_BLOCKS_LOSSLESS`). A level
         whose tile grid exceeds ``K`` in either dim is split into ``K×K``-tile
         supertiles so each ``.fits.fz`` stays edge-cacheable; smaller levels emit a
         single file (byte-identical to the old layout).
@@ -811,10 +875,10 @@ def build_pyramid(
         Maximum workers. Placed inputs can run multiple supertiles per level in
         parallel. Auto caps workers at the smaller of CPU and level counts.
     verify
-        Read each written level back and check the lossy round-trip (NaN mask +
-        quantization tolerance). Default True; set False to skip the second full
-        decode per level on very large mosaics where memory is the constraint (the
-        cheap heap-overflow header check still runs).
+        Read each written level back and check the round-trip (lossy: NaN mask +
+        quantization tolerance; lossless: bit for bit). Default True; set False to
+        skip the second full decode per level on very large mosaics where memory is
+        the constraint (the cheap heap-overflow header check still runs).
     grid_frame
         Optional shared :class:`placed_tiles.GridFrame`. When set, the input is
         placed onto that frame's reference + extent (NaN-padded if it covers only a
@@ -830,6 +894,10 @@ def build_pyramid(
     Manifest
         The written manifest, also serialized to ``output_dir/manifest.json``.
     """
+    if supertile_blocks is None:
+        supertile_blocks = (
+            DEFAULT_SUPERTILE_BLOCKS_LOSSLESS if lossless else DEFAULT_SUPERTILE_BLOCKS
+        )
     if supertile_blocks < 1:
         raise ValueError(f"supertile_blocks must be >= 1 (got {supertile_blocks})")
     if processes is not None and processes < 1:
@@ -890,6 +958,7 @@ def build_pyramid(
                 stem=stem,
                 tile_size=tile_size,
                 quantize_level=quantize_level,
+                lossless=lossless,
                 supertile_blocks=supertile_blocks,
                 size_budget=size_budget_bytes,
                 native_npy=str(native_npy),

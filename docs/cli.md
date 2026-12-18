@@ -64,11 +64,17 @@ The build is **resumable**: each band is promoted into the dataset the instant i
 finishes, so a cancelled or crashed build keeps every completed band, and a
 re-run skips them. Reuse keys on a band's *presence*, not the parameters it was
 built with — so after changing a `[build]` knob you must pass `--overwrite` to
-force a clean rebuild. `fitsgl.json` and the viewer are always re-emitted.
+force a clean rebuild. The exception is `[build].lossless`: a band built with the
+other setting is rebuilt automatically. `fitsgl.json` and the viewer are always
+re-emitted.
 
-Every level is a **display-only** product: `RICE_1`, `quantize_level=8`,
-`SUBTRACTIVE_DITHER_2` — lossy but photometry-faithful to ~0.03%. Ship your raw
-lossless mosaic separately; this pipeline does not.
+By default every level is a **display-only** product: `RICE_1`,
+`quantize_level=8`, `SUBTRACTIVE_DITHER_2` — lossy but photometry-faithful to
+~0.03%. Set `[build].lossless = true` to write every level as unquantized
+`GZIP_2` instead: the tiles then decode bit-exactly to the float32 pixels (inputs
+are read as float32), at several times the size. On a synthetic 4096×4096
+noise-dominated mosaic, the lossless pyramid was ~3.7× the lossy one and about
+the size of the input FITS file.
 
 ## Command reference
 
@@ -289,8 +295,9 @@ input = "mosaics/cosmos_f150w_*.fits"   # glob: several pre-tiled tiles onto one
 
 [build]
 quantize_level = 8               # RICE_1 quantization (default 8; display-only)
+# lossless = true                # bit-exact GZIP_2 tiles instead (default false)
 tile_size = 256                  # fpack-internal tile size (default 256)
-# supertile_blocks = 48          # render-tiles per side per .fits.fz file (default 48)
+# supertile_blocks = 48          # render-tiles per side per .fits.fz file (default 48; 32 if lossless)
 # shared_grid = true             # co-grid bands of differing footprint (default on)
 
 [viewer]
@@ -336,6 +343,11 @@ Key notes, verified against the parser:
 - `[build]` numeric keys are integers; `quantize_level` and `tile_size` must be
   positive, `supertile_blocks ≥ 1`. Changing any of these requires `fitsgl build
   --overwrite`.
+- `[build].lossless` (boolean, default `false`) writes `GZIP_2` levels with no
+  quantization, bit-exact to the float32 pixels; `quantize_level` is then
+  ignored. Unquantized float32 noise barely compresses, so `supertile_blocks`
+  defaults to 32 instead of 48 to keep every file under the 512 MB CDN cap.
+  Flipping it rebuilds the affected bands without `--overwrite`.
 - `[build].shared_grid` (boolean, default `true`) co-grids bands that share a WCS
   but cover different tile footprints — e.g. F444W over 20 tiles, F410M over 18 —
   onto one grid, NaN-padding the smaller ones so they composite in RGB. It is a
@@ -500,6 +512,7 @@ fitsgl-gen --synthetic /tmp/synth.fits             # write a synthetic mosaic, t
 | `inputs` (positional) | — | One or more FITS mosaics. |
 | `-o, --output-dir` | `<stem>_pyramid/` | Output dir (single input only — rejected with multiple inputs). |
 | `--tile-size` | 256 | fpack-internal tile size. |
-| `--quantize-level` | 8 | RICE_1 quantization (display-only). |
+| `--quantize-level` | 8 | RICE_1 quantization (display-only). Ignored with `--lossless`. |
+| `--lossless` | off | Unquantized GZIP_2 levels, bit-exact to the float32 pixels. |
 | `--processes` | auto | Worker processes. |
 | `--synthetic PATH` | — | Write a synthetic test mosaic to PATH, then build it. |

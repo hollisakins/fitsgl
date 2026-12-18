@@ -476,3 +476,24 @@ def test_overwrite_cli_flag_threads_through(tmp_path):
     # Re-run with --overwrite: the band is rebuilt (new inode), not reused.
     assert main(["build", "-c", str(toml), "-o", str(out), "--overwrite"]) == 0
     assert _band_inode(out / "demo", "img") != ino
+
+
+def test_flipping_lossless_rebuilds_cached_band(tmp_path):
+    """A band cached with the other [build].lossless setting is rebuilt even without
+    --overwrite, so lossy tiles never pass for lossless ones (or vice versa)."""
+    _write_band(tmp_path, "img", 1)
+    out_root = tmp_path / "dist"
+    lossy_cfg = load_config(_toml(tmp_path, [("img", "img.fits")]))
+    first = build_dataset(lossy_cfg, out_root)
+    m = read_manifest(first.dataset_dir / "img" / "manifest.json")
+    assert not any(lvl.lossless for lvl in m.levels)
+
+    toml = tmp_path / "fitsgl.toml"
+    toml.write_text(toml.read_text().replace("[build]\n", "[build]\nlossless = true\n"))
+    second = build_dataset(load_config(toml), out_root)
+    assert second.reused_bands == ()
+    m = read_manifest(second.dataset_dir / "img" / "manifest.json")
+    assert all(lvl.lossless and lvl.compression == "GZIP_2" for lvl in m.levels)
+
+    third = build_dataset(load_config(toml), out_root)  # same setting -> reused
+    assert third.reused_bands == ("img",)

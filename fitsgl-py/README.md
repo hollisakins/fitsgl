@@ -43,9 +43,10 @@ fitsgl deploy               # push to Cloudflare R2 + purge the CDN edge
 
 ## What you get
 
-- Per-band tile pyramids: `RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2`.
-  These are a lossy, display-only product (photometry-faithful to ~0.03%), so ship
-  your raw lossless mosaic separately.
+- Per-band tile pyramids: by default `RICE_1`, `quantize_level=8`,
+  `SUBTRACTIVE_DITHER_2`, a lossy display product (photometry-faithful to ~0.03%).
+  Set `[build].lossless = true` for bit-exact `GZIP_2` tiles instead, at several
+  times the size.
 - Large mosaics are split into supertiles to stay under object-size caps, and
   pre-tiled mosaics that share a WCS grid are ingested directly.
 - Optional catalog overlays (`catalog.csv`).

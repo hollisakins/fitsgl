@@ -24,9 +24,14 @@ testing core changes against live R2 tiles without a deploy).
   written last as the completeness marker, and a copy of the vendored viewer
   (`index.html` + `assets/`). `python -m fitsgl` / `fitsgl-gen`
   (`fitsgl.__main__:main`, `build_pyramid.build_pyramid`) is the low-level
-  single-pyramid primitive. Every pyramid level is a display-only product:
-  `RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2` (lossy but ~0.03%
-  photometry-faithful; the raw lossless mosaic ships separately).
+  single-pyramid primitive. By default every pyramid level is a display-only
+  product: `RICE_1`, `quantize_level=8`, `SUBTRACTIVE_DITHER_2` (lossy but ~0.03%
+  photometry-faithful). `[build].lossless = true` (`--lossless`) writes unquantized
+  `GZIP_2` instead, bit-exact to the float32 pixels; it defaults
+  `supertile_blocks` to 32 (not 48) so incompressible float32 stays under the
+  512 MB object cap, and a band cached with the other setting is always rebuilt.
+  Never use `RICE_1` with `quantize_level=0` for floats: astropy casts them to
+  integers.
 - `fitsgl-core/` — TypeScript library (npm `@fitsgl/core`). Three entry subpaths:
   `.` (`src/index.ts`, a deliberately **narrow** public API — D11), `./react`
   (`src/react/index.tsx` — the `<FitsExplorer>` + `<FitsViewer>` React tier), and

@@ -73,7 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_QUANTIZE_LEVEL,
         help=f"RICE_1 quantization level for every level (default "
-        f"{DEFAULT_QUANTIZE_LEVEL}); the pyramid is a lossy display-only product.",
+        f"{DEFAULT_QUANTIZE_LEVEL}); the pyramid is a lossy display-only product. "
+        "Ignored with --lossless.",
+    )
+    p.add_argument(
+        "--lossless",
+        action="store_true",
+        help="Write every level as unquantized GZIP_2, bit-exact to the float32 "
+        "pixels (larger files) instead of lossy RICE_1.",
     )
     p.add_argument(
         "--processes",
@@ -122,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=out_dir,
                 tile_size=args.tile_size,
                 quantize_level=args.quantize_level,
+                lossless=args.lossless,
                 processes=args.processes,
             )
         except StopAndAsk as e:

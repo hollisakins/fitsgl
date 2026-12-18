@@ -703,3 +703,100 @@ def test_staged_native_matches_worker_cast(tmp_path, dtype):
             _downsample(raw, factor).view(np.uint32),
             _downsample(staged, factor).view(np.uint32),
         )
+
+
+# --------------------------------------------------------------------------- #
+# Lossless (GZIP_2, unquantized) pyramids
+# --------------------------------------------------------------------------- #
+def _bits_equal(a, b):
+    """Bit-exact float32 equality, with NaN treated as no-data (payload ignored)."""
+    a = np.asarray(a, dtype=np.float32)
+    b = np.asarray(b, dtype=np.float32)
+    nan = np.isnan(a)
+    return np.array_equal(nan, np.isnan(b)) and np.array_equal(
+        a.view(np.uint32)[~nan], b.view(np.uint32)[~nan]
+    )
+
+
+@pytest.fixture(scope="module")
+def lossless_pyramid(tmp_path_factory):
+    d = tmp_path_factory.mktemp("lossless")
+    image, header, _ = generate_synthetic_mosaic(shape=(600, 700), seed=21)
+    image = image.astype(np.float32)
+    image[:40, :50] = np.nan  # a no-data corner
+    image[300, 300] = 0.0
+    src = d / "m.fits"
+    fits.PrimaryHDU(data=image, header=header).writeto(src, overwrite=True)
+    manifest = build_pyramid(src, output_dir=d / "out", lossless=True, processes=1)
+    return {"outdir": d / "out", "manifest": manifest, "image": image}
+
+
+def test_lossless_levels_are_gzip2_and_flagged(lossless_pyramid):
+    m = lossless_pyramid["manifest"]
+    assert len(m.levels) >= 2
+    for lvl in m.levels:
+        assert lvl.compression == "GZIP_2"
+        assert lvl.lossless is True
+        hdr = _read_compression_header(lossless_pyramid["outdir"] / lvl.filename)
+        assert hdr["ZCMPTYPE"] == "GZIP_2"
+        assert "ZQUANTIZ" not in hdr  # no quantization, no dither
+    # The written manifest.json carries the same flags.
+    on_disk = read_manifest(lossless_pyramid["outdir"] / "manifest.json")
+    assert all(lvl.lossless and lvl.compression == "GZIP_2" for lvl in on_disk.levels)
+
+
+def test_lossless_levels_decode_bit_exactly(lossless_pyramid):
+    out, m, image = lossless_pyramid["outdir"], lossless_pyramid["manifest"], lossless_pyramid["image"]
+    assert _bits_equal(_read_image(out / m.levels[0].filename), image)
+    # Coarser levels are exact copies of the float32 block averages the builder made.
+    z1 = m.levels[1]
+    assert _bits_equal(_read_image(out / z1.filename), _downsample(image, 2)[: z1.shape[0], : z1.shape[1]])
+
+
+def test_lossless_uses_smaller_default_supertiles(tmp_path, monkeypatch):
+    """With supertile_blocks unset, lossless picks DEFAULT_SUPERTILE_BLOCKS_LOSSLESS
+    (shrunk here to 1 so a small image shows the split); lossy keeps the usual default."""
+    import importlib
+
+    bp = importlib.import_module("fitsgl.build_pyramid")  # the module, not the function
+    monkeypatch.setattr(bp, "DEFAULT_SUPERTILE_BLOCKS_LOSSLESS", 1)
+    image, header, _ = generate_synthetic_mosaic(shape=(512, 512), seed=22)
+    src = tmp_path / "m.fits"
+    fits.PrimaryHDU(data=image, header=header).writeto(src, overwrite=True)
+    lossless = build_pyramid(src, output_dir=tmp_path / "ll", lossless=True, processes=1)
+    lossy = build_pyramid(src, output_dir=tmp_path / "ly", processes=1)
+    assert len(lossless.levels[0].supertiles) == 4  # 2x2 tile grid in 1x1 supertiles
+    assert len(lossy.levels[0].supertiles) == 1
+    # An explicit supertile_blocks still wins over the lossless default.
+    explicit = build_pyramid(src, output_dir=tmp_path / "ex", lossless=True, supertile_blocks=2, processes=1)
+    assert len(explicit.levels[0].supertiles) == 1
+
+
+def test_verify_exact_accepts_identical_and_ignores_nan_payloads():
+    from fitsgl.build_pyramid import _verify_exact
+
+    rng = np.random.default_rng(3)
+    a = rng.normal(size=(300, 400)).astype(np.float32)
+    a[5:9, 5:9] = np.nan
+    a[0, 0] = np.inf
+    b = a.copy()
+    # A different NaN bit pattern is still no-data.
+    b.view(np.uint32)[5, 5] = 0x7FC00001
+    _verify_exact(a, b, 0)
+
+
+def test_verify_exact_rejects_a_one_ulp_change_and_nan_mask_changes():
+    from fitsgl.build_pyramid import _verify_exact
+
+    rng = np.random.default_rng(4)
+    a = rng.normal(size=(300, 400)).astype(np.float32)
+    b = a.copy()
+    b[123, 45] = np.nextafter(b[123, 45], np.float32(np.inf))
+    with pytest.raises(RuntimeError, match=r"y=123, x=45"):
+        _verify_exact(a, b, 0)
+    c = a.copy()
+    c[1, 1] = np.nan
+    with pytest.raises(RuntimeError, match="NaN mask"):
+        _verify_exact(a, c, 0)
+    with pytest.raises(RuntimeError, match="shape"):
+        _verify_exact(a, a[:-1], 0)

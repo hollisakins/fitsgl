@@ -3,9 +3,10 @@
 Phase 1 of a browser-side FITS mosaic renderer. For each input mosaic this
 package produces N+1 separate fpacked FITS files, one per resolution level.
 
-Every level (z=0..N) uses RICE_1 with quantize_level=8 and SUBTRACTIVE_DITHER_2
--- a lossy, display-only product (q=8 preserves photometry to ~0.03% on real
-data). The raw, lossless science mosaic is distributed separately, not here.
+By default every level (z=0..N) uses RICE_1 with quantize_level=8 and
+SUBTRACTIVE_DITHER_2 -- a lossy, display-only product (q=8 preserves photometry
+to ~0.03% on real data). With ``lossless=True`` every level is unquantized
+GZIP_2 instead, bit-exact to the float32 pixels.
 
 All levels share a 256x256 fpack-internal tile size, the unit of HTTP byte
 ranges the browser client requests.
