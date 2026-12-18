@@ -41,8 +41,11 @@ With FitsGL, you can:
    Any host that honors HTTP range requests will do: an S3 or R2 bucket, nginx, or your laptop running `fitsgl serve`.
 
 **The demo above opens a 10.6 GB mosaic after downloading under 2 MB.**
+That 10.6 GB is every resolution level for all 21 filters, ~12× smaller than the full-resolution mosaics themselves (131 GB as uncompressed float32).
 Zooming in fetches only the tiles in view, at the resolution on screen, and the browser keeps them in a local cache for the next visit.
 <!-- caveat: measured for the default (fully zoomed-out) view in headless Chromium at 1400x850; zooming in fetches more -->
+<!-- caveat: 131 GB = 21 x 30000 x 51899 x 4 bytes, science arrays only; originals with ERR/WHT extensions are larger, and losslessly compressed originals are smaller. -->
+<!-- hedged: That 10.6 GB is every resolution level for all 21 filters; the full-resolution science images alone are 131 GB as uncompressed float32. -->
 
 **Isn't the pyramid lossy?**
 Yes, deliberately.
