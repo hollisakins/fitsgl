@@ -737,9 +737,14 @@ def test_lossless_levels_are_gzip2_and_flagged(lossless_pyramid):
     for lvl in m.levels:
         assert lvl.compression == "GZIP_2"
         assert lvl.lossless is True
-        hdr = _read_compression_header(lossless_pyramid["outdir"] / lvl.filename)
+        path = lossless_pyramid["outdir"] / lvl.filename
+        hdr = _read_compression_header(path)
         assert hdr["ZCMPTYPE"] == "GZIP_2"
-        assert "ZQUANTIZ" not in hdr  # no quantization, no dither
+        # No quantization: no per-tile ZSCALE/ZZERO columns and no dither. (astropy < 7
+        # still writes ZQUANTIZ = 'NO_DITHER' here; astropy >= 7 omits the keyword.)
+        assert hdr.get("ZQUANTIZ", "NO_DITHER") == "NO_DITHER"
+        with fits.open(path, disable_image_compression=True) as hdul:
+            assert "ZSCALE" not in hdul[1].columns.names
     # The written manifest.json carries the same flags.
     on_disk = read_manifest(lossless_pyramid["outdir"] / "manifest.json")
     assert all(lvl.lossless and lvl.compression == "GZIP_2" for lvl in on_disk.levels)
